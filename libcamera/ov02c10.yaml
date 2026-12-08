@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: CC0-1.0
+#
+# libcamera soft-ISP tuning: OmniVision OV02C10, Samsung Galaxy Book4 Edge.
+# Based on ciscobugger/book4-edge-linux (NP750XQA). The colour matrix (Ccm) was
+# removed for the 16": it amplified blue noise ~1.7x in dim light.
+#
+# BlackLevel: the sensor's programmed BLC pedestal (0x4002/0x4003 = 0x40 at 10 bits).
+# gamma/contrast/saturation need the companion Adjust patch; upstream ignores them.
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096
+  - Awb:
+  - Adjust:
+      gamma: 2.4
+      contrast: 1.08
+      saturation: 1.00
+  - Agc:
+...
