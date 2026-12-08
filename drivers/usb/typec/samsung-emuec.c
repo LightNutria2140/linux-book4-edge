@@ -64,6 +64,14 @@
 #define S2MM006_ENTER_USB_SUCCESS	(2 << 2)
 #define S2MM006_MAX_CHARGE_MW		65000
 #define S2MM006_MAX_CHARGE_MV		20000
+/*
+ * A 20 V request to a third-party 65 W charger intermittently timed out
+ * after 2 s on re-attach and the port then stayed at 5 V. Wait longer for
+ * the new contract and retry a failed request a few times.
+ */
+#define S2MM006_PD_REQUEST_TIMEOUT_MS	5000
+#define S2MM006_PD_REQUEST_ATTEMPTS	3
+#define S2MM006_PD_RETRY_DELAY_MS	1000
 
 enum samsung_emuec_mode {
 	SAMSUNG_EMUEC_MODE_NONE,
@@ -103,7 +111,7 @@ struct samsung_emuec {
 	bool dp_enter_requested;
 	bool dp_hpd;
 	u8 dp_pin;
-	bool pd_attempted;
+	u8 pd_attempts;
 	u8 caps_retries;
 };
 
@@ -267,7 +275,7 @@ static void samsung_emuec_detach(struct samsung_emuec *pdic)
 		schedule_work(&pdic->hpd_work);
 	}
 	pdic->dp_pin = 0;
-	pdic->pd_attempted = false;
+	pdic->pd_attempts = 0;
 	pdic->usb_mode = USB_MODE_NONE;
 	pdic->caps_retries = 0;
 	pdic->attempted_mode = SAMSUNG_EMUEC_MODE_NONE;
@@ -377,7 +385,7 @@ static int samsung_emuec_request_pdo(struct samsung_emuec *pdic, u32 rdo)
 	if (ret)
 		return ret;
 
-	for (i = 0; i < 20; i++) {
+	for (i = 0; i < S2MM006_PD_REQUEST_TIMEOUT_MS / 100; i++) {
 		msleep(100);
 		ret = samsung_emuec_active_rdo(pdic, &active);
 		if (ret)
@@ -447,12 +455,18 @@ static void samsung_emuec_update_pd(struct samsung_emuec *pdic)
 		rdo_op_current(active) > pdo_max_current(pdos[actual - 1]) ||
 		pdo_fixed_voltage(pdos[actual - 1]) *
 		rdo_op_current(active) < mv * ma) {
-		if (!pdic->pd_attempted) {
-			pdic->pd_attempted = true;
+		if (pdic->pd_attempts < S2MM006_PD_REQUEST_ATTEMPTS) {
+			pdic->pd_attempts++;
 			ret = samsung_emuec_request_pdo(pdic, requested);
-			if (ret)
+			if (ret) {
 				dev_warn(&pdic->client->dev,
-						"PD contract request failed: %d\n", ret);
+					 "PD contract request %u/%u failed: %d\n",
+					 pdic->pd_attempts,
+					 S2MM006_PD_REQUEST_ATTEMPTS, ret);
+				if (pdic->pd_attempts < S2MM006_PD_REQUEST_ATTEMPTS)
+					mod_delayed_work(system_dfl_wq, &pdic->work,
+						msecs_to_jiffies(S2MM006_PD_RETRY_DELAY_MS));
+			}
 			ret = samsung_emuec_active_rdo(pdic, &active);
 			if (ret)
 				return;
