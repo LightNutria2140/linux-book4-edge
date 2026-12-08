@@ -61,7 +61,7 @@ cd ~/linux-book4-edge
 ./install/wsl-prepare.sh
 ```
 - This copies the firmware out of the Windows driver store (read only), builds the kernel, modules and the 16" dtb with `install/config-book4e16`, and writes everything to `C:\book4e-linux\<kernel version>\`. Copy that folder to a USB stick, plus the dtb to the root of the stick.
-- Installing Linux: turn off Secure Boot (F2), boot the ARM64 installer, add `clk_ignore_unused pd_ignore_unused arm64.nopauth efi=noruntime` to the `linux` line in GRUB and load the dtb from the stick (exact lines in [INSTALL.md](INSTALL.md))
+- Installing Linux: turn off Secure Boot (F2), boot the ARM64 installer, add `clk_ignore_unused pd_ignore_unused arm64.nopauth efi=noruntime` to the `linux` line in GRUB and load the dtb from the stick.
 - On the installed system: boot it the same way, then run `sudo ./install-on-laptop.sh` from the copied folder. It installs the firmware, kernel, modules and dtb, sets `ov02c10 alt_pll=1` and builds the initramfs (Ubuntu or Fedora). It doesn't change the bootloader: it prints a GRUB entry to add to `/etc/grub.d/40_custom`, then run `sudo update-grub` (Ubuntu) or `sudo grub2-mkconfig -o /boot/grub2/grub.cfg` (Fedora).
 - Only the firmware (already running Linux): `./install/wsl-prepare.sh --firmware-only` in WSL, then `sudo ./install-on-laptop.sh --firmware`
 
