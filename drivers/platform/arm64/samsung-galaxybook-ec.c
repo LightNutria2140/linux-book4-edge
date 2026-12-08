@@ -4,6 +4,7 @@
  *
  * Report battery and AC adapter status and control the keyboard backlight
  * through the ENE KB9058 EC mailbox, and report EC hotkey events.
+ * Pass the USB-C PD contract to the EC as the charger input limit.
  * The NP750XQB ACPI ECTC, BATC and ADP1 methods describe the battery
  * register layout used here.
  */
@@ -11,17 +12,22 @@
 #include <linux/bitops.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/errno.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/leds.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
+#include <linux/pm.h>
 #include <linux/power_supply.h>
 #include <linux/platform_profile.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/workqueue.h>
 
 #define GALAXYBOOK_EC_FLAGS		0x80
 #define GALAXYBOOK_EC_BAT_STATUS	0x84
@@ -35,7 +41,23 @@
 #define GALAXYBOOK_EC_AC_PRESENT	BIT(2)
 #define GALAXYBOOK_EC_BAT_DISCHARGING	BIT(0)
 #define GALAXYBOOK_EC_BAT_CHARGING	BIT(1)
-#define GALAXYBOOK_EC_BAT_FULL		BIT(3)
+
+/*
+ * The EC interrupt fires on AC adapter changes but was not observed to
+ * fire on capacity, voltage or current changes, so also poll the battery.
+ */
+#define GALAXYBOOK_EC_POLL_INTERVAL	msecs_to_jiffies(10000)
+
+/*
+ * The Windows Samsung USB-C driver passes every charger contract to the EC
+ * (SecEcSetInputChargeValue and SecEcSetTAInfoWatt). Without it the EC keeps
+ * the input limit UEFI left behind, which is only a trickle when no charger
+ * was connected at boot.
+ */
+#define GALAXYBOOK_EC_CMD_INPUT_CURRENT	0x90	/* payload: limit in mA, LE16 */
+#define GALAXYBOOK_EC_CMD_ADAPTER_INFO	0x91	/* payload: watts, 100 mV units */
+#define GALAXYBOOK_EC_INPUT_MIN_MA	500
+#define GALAXYBOOK_EC_INPUT_MAX_MA	5000
 
 struct galaxybook_battery_data {
 	int status;
@@ -61,6 +83,17 @@ struct samsung_galaxybook_ec {
 	/* Serializes mailbox transactions and cached supply/profile state. */
 	struct mutex lock;
 	struct galaxybook_battery_data data;
+	struct delayed_work poll_work;
+	struct notifier_block psy_nb;
+	struct work_struct charger_work;
+	/* Last contract sent to the EC, 0 if none; protected by lock. */
+	unsigned int sent_ma;
+	unsigned int sent_mv;
+};
+
+struct galaxybook_pd_contract {
+	unsigned int ma;
+	unsigned int mv;
 };
 
 static int galaxybook_ec_read_mailbox(struct i2c_client *client, u16 address,
@@ -195,6 +228,128 @@ static enum led_brightness galaxybook_kbd_backlight_get(struct led_classdev *led
 	return brightness;
 }
 
+/* Run an EC extended command that takes a two-byte payload. Caller holds lock. */
+static int galaxybook_ec_command(struct samsung_galaxybook_ec *ec, u8 command,
+				 u8 data0, u8 data1)
+{
+	u8 select[] = { 0x40, 0x00, 0xf4, 0x80, data0 };
+	u8 execute[] = { 0x40, 0x00, 0xff, 0x10, command };
+	int ret;
+
+	ret = galaxybook_ec_wait_ready(ec->client);
+	if (ret)
+		return ret;
+
+	ret = i2c_master_send(ec->client, select, sizeof(select));
+	if (ret != sizeof(select))
+		return ret < 0 ? ret : -EIO;
+	usleep_range(5000, 6000);
+
+	select[3] = 0x81;
+	select[4] = data1;
+	ret = i2c_master_send(ec->client, select, sizeof(select));
+	if (ret != sizeof(select))
+		return ret < 0 ? ret : -EIO;
+	usleep_range(5000, 6000);
+
+	ret = i2c_master_send(ec->client, execute, sizeof(execute));
+	if (ret != sizeof(execute))
+		return ret < 0 ? ret : -EIO;
+
+	return galaxybook_ec_wait_ready(ec->client);
+}
+
+static int galaxybook_pd_contract_find(struct power_supply *psy, void *data)
+{
+	struct galaxybook_pd_contract *best = data;
+	union power_supply_propval val;
+	unsigned int mv, ma;
+
+	if (psy->desc->type != POWER_SUPPLY_TYPE_USB_PD)
+		return 0;
+	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val) ||
+	    !val.intval)
+		return 0;
+	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val) ||
+	    val.intval <= 0)
+		return 0;
+	mv = val.intval / 1000;
+	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_MAX, &val) ||
+	    val.intval <= 0)
+		return 0;
+	ma = val.intval / 1000;
+
+	if ((u64)mv * ma > (u64)best->mv * best->ma) {
+		best->mv = mv;
+		best->ma = ma;
+	}
+	return 0;
+}
+
+static void galaxybook_charger_work(struct work_struct *work)
+{
+	struct samsung_galaxybook_ec *ec =
+		container_of(work, struct samsung_galaxybook_ec, charger_work);
+	struct galaxybook_pd_contract best = {};
+	unsigned int ma, watts, decivolts;
+	int ret;
+
+	power_supply_for_each_psy(&best, galaxybook_pd_contract_find);
+
+	guard(mutex)(&ec->lock);
+
+	if (!best.ma || best.mv < 4500) {
+		/* Detached: send the next contract even if it repeats. */
+		ec->sent_ma = 0;
+		ec->sent_mv = 0;
+		return;
+	}
+	if (best.ma == ec->sent_ma && best.mv == ec->sent_mv)
+		return;
+
+	ma = clamp(best.ma, GALAXYBOOK_EC_INPUT_MIN_MA, GALAXYBOOK_EC_INPUT_MAX_MA);
+	watts = min_t(unsigned int, (u64)best.mv * ma / 1000000, 0xff);
+	decivolts = min_t(unsigned int, best.mv / 100, 0xff);
+
+	ret = galaxybook_ec_command(ec, GALAXYBOOK_EC_CMD_INPUT_CURRENT,
+				    ma & 0xff, ma >> 8);
+	if (!ret)
+		ret = galaxybook_ec_command(ec, GALAXYBOOK_EC_CMD_ADAPTER_INFO,
+					    watts, decivolts);
+	if (ret) {
+		dev_warn(&ec->client->dev,
+			 "failed to set charger input limit: %d\n", ret);
+		return;
+	}
+
+	ec->sent_ma = best.ma;
+	ec->sent_mv = best.mv;
+	dev_info(&ec->client->dev, "charger input limit %u mA (%u mV, %u W)\n",
+		 ma, best.mv, watts);
+}
+
+static int galaxybook_psy_notify(struct notifier_block *nb,
+				 unsigned long event, void *data)
+{
+	struct samsung_galaxybook_ec *ec =
+		container_of(nb, struct samsung_galaxybook_ec, psy_nb);
+	struct power_supply *psy = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED &&
+	    psy->desc->type == POWER_SUPPLY_TYPE_USB_PD)
+		schedule_work(&ec->charger_work);
+
+	return NOTIFY_OK;
+}
+
+static void galaxybook_psy_unregister(void *data)
+{
+	struct samsung_galaxybook_ec *ec = data;
+
+	power_supply_unreg_notifier(&ec->psy_nb);
+	cancel_work_sync(&ec->charger_work);
+}
+
 static int galaxybook_ec_read_byte(struct i2c_client *client, u8 reg, u8 *value)
 {
 	u8 select[] = { 0x40, 0x00, 0xf4, 0x80, reg };
@@ -251,15 +406,6 @@ static int galaxybook_battery_refresh(struct samsung_galaxybook_ec *ec,
 	data->present = !!(flags & GALAXYBOOK_EC_BAT_PRESENT);
 	data->ac_online = !!(flags & GALAXYBOOK_EC_AC_PRESENT);
 
-	if (state & GALAXYBOOK_EC_BAT_FULL)
-		data->status = POWER_SUPPLY_STATUS_FULL;
-	else if (state & GALAXYBOOK_EC_BAT_CHARGING)
-		data->status = POWER_SUPPLY_STATUS_CHARGING;
-	else if (state & GALAXYBOOK_EC_BAT_DISCHARGING)
-		data->status = POWER_SUPPLY_STATUS_DISCHARGING;
-	else
-		data->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
-
 	/* BATC._BST reads the upper big-endian word of B1RR. */
 	ret = galaxybook_ec_read_word(client, GALAXYBOOK_EC_REMAINING, 2,
 				      &data->charge_now);
@@ -306,6 +452,23 @@ static int galaxybook_battery_refresh(struct samsung_galaxybook_ec *ec,
 		current_ma = -1;
 	if (data->cycle_count == 0xffff)
 		data->cycle_count = -1;
+
+	/*
+	 * Bit 3 of the status byte was observed set while charging (0x0a),
+	 * discharging (0x09) and idle on AC (0x08), so it does not indicate a
+	 * full battery. Report full only once the charge reaches charge_full;
+	 * an idle battery below that, such as one held at a charge limit, is
+	 * not charging.
+	 */
+	if (state & GALAXYBOOK_EC_BAT_CHARGING)
+		data->status = POWER_SUPPLY_STATUS_CHARGING;
+	else if (state & GALAXYBOOK_EC_BAT_DISCHARGING)
+		data->status = POWER_SUPPLY_STATUS_DISCHARGING;
+	else if (data->charge_now >= 0 && data->charge_full > 0 &&
+		 data->charge_now >= data->charge_full)
+		data->status = POWER_SUPPLY_STATUS_FULL;
+	else
+		data->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
 
 	if (current_ma >= 0) {
 		current_ma = abs((s16)current_ma);
@@ -577,15 +740,11 @@ static bool galaxybook_ec_handle_event(struct samsung_galaxybook_ec *ec)
 	return false;
 }
 
-static irqreturn_t galaxybook_ec_irq_thread(int irq, void *ptr)
+static void galaxybook_ec_update(struct samsung_galaxybook_ec *ec)
 {
-	struct samsung_galaxybook_ec *ec = ptr;
 	struct galaxybook_battery_data data = {};
 	bool changed = false;
 	int ret;
-
-	if (galaxybook_ec_handle_event(ec))
-		return IRQ_HANDLED;
 
 	scoped_guard(mutex, &ec->lock) {
 		ret = galaxybook_battery_refresh(ec, &data);
@@ -602,6 +761,27 @@ static irqreturn_t galaxybook_ec_irq_thread(int irq, void *ptr)
 		power_supply_changed(ec->battery);
 		power_supply_changed(ec->ac);
 	}
+}
+
+static void galaxybook_ec_poll_work(struct work_struct *work)
+{
+	struct samsung_galaxybook_ec *ec =
+		container_of(to_delayed_work(work), struct samsung_galaxybook_ec,
+			     poll_work);
+
+	galaxybook_ec_update(ec);
+	queue_delayed_work(system_freezable_wq, &ec->poll_work,
+			   GALAXYBOOK_EC_POLL_INTERVAL);
+}
+
+static irqreturn_t galaxybook_ec_irq_thread(int irq, void *ptr)
+{
+	struct samsung_galaxybook_ec *ec = ptr;
+
+	if (galaxybook_ec_handle_event(ec))
+		return IRQ_HANDLED;
+
+	galaxybook_ec_update(ec);
 
 	return IRQ_HANDLED;
 }
@@ -701,10 +881,49 @@ static int samsung_galaxybook_ec_probe(struct i2c_client *client)
 	} else {
 		dev_warn(&client->dev, "platform profiles unavailable: %d\n", ret);
 	}
-	return devm_request_threaded_irq(&client->dev, client->irq, NULL,
-					 galaxybook_ec_irq_thread, IRQF_ONESHOT,
-					 dev_name(&client->dev), ec);
+	ret = devm_request_threaded_irq(&client->dev, client->irq, NULL,
+					galaxybook_ec_irq_thread, IRQF_ONESHOT,
+					dev_name(&client->dev), ec);
+	if (ret)
+		return ret;
+
+	ret = devm_delayed_work_autocancel(&client->dev, &ec->poll_work,
+					   galaxybook_ec_poll_work);
+	if (ret)
+		return ret;
+
+	queue_delayed_work(system_freezable_wq, &ec->poll_work,
+			   GALAXYBOOK_EC_POLL_INTERVAL);
+
+	INIT_WORK(&ec->charger_work, galaxybook_charger_work);
+	ec->psy_nb.notifier_call = galaxybook_psy_notify;
+	ret = power_supply_reg_notifier(&ec->psy_nb);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(&client->dev, galaxybook_psy_unregister, ec);
+	if (ret)
+		return ret;
+
+	/* Pick up a charger that negotiated before this driver probed. */
+	schedule_work(&ec->charger_work);
+	return 0;
 }
+
+static int samsung_galaxybook_ec_resume(struct device *dev)
+{
+	struct samsung_galaxybook_ec *ec = dev_get_drvdata(dev);
+
+	/* The EC may have reset the input limit while suspended. */
+	scoped_guard(mutex, &ec->lock) {
+		ec->sent_ma = 0;
+		ec->sent_mv = 0;
+	}
+	schedule_work(&ec->charger_work);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(samsung_galaxybook_ec_pm, NULL,
+				samsung_galaxybook_ec_resume);
 
 static const struct of_device_id samsung_galaxybook_ec_of_match[] = {
 	{ .compatible = "samsung,galaxybook4-edge-ec" },
@@ -716,6 +935,7 @@ static struct i2c_driver samsung_galaxybook_ec_driver = {
 	.driver = {
 		.name = "samsung-galaxybook-ec",
 		.of_match_table = samsung_galaxybook_ec_of_match,
+		.pm = pm_sleep_ptr(&samsung_galaxybook_ec_pm),
 	},
 	.probe = samsung_galaxybook_ec_probe,
 };
