@@ -343,6 +343,26 @@ static const s64 link_freq_menu_items[] = {
 	OV02C10_LINK_FREQ_400MHZ,
 };
 
+/*
+ * On the Samsung Galaxy Book4 Edge 16" the default 2-lane PLL setup gives a
+ * CSI-2 link where about a quarter of the packets fail their CRC and no frame
+ * ever completes. The Windows driver for this module programs PLL1 with
+ * 0x0303 = 0x06 and 0x0305 = 0x71 and leaves 0x0316 at its reset value; with
+ * those settings the link is error free. The pixel rate was measured from
+ * the resulting frame rate (32.56 fps at HTS 2280 / VTS 2328).
+ *
+ * The 14" model uses the same machine compatible and is untested, so this is
+ * opt-in through a module parameter.
+ */
+static bool alt_pll;
+module_param(alt_pll, bool, 0444);
+MODULE_PARM_DESC(alt_pll,
+		 "Use the Windows 2-lane PLL settings (Galaxy Book4 Edge 16\")");
+
+#define OV02C10_ALT_PLL_PRE_DIV		0x06
+#define OV02C10_ALT_PLL_MULT		0x71
+#define OV02C10_ALT_PLL_PIXEL_RATE	172800000ULL
+
 static const struct ov02c10_mode supported_modes[] = {
 	{
 		.width = 1928,
@@ -509,6 +529,8 @@ static int ov02c10_init_controls(struct ov02c10 *ov02c10)
 	/* MIPI lanes are DDR -> use link-freq * 2 */
 	pixel_rate = div_u64(link_freq_menu_items[ov02c10->link_freq_index] *
 			     2 * ov02c10->mipi_lanes, OV02C10_RGB_DEPTH);
+	if (alt_pll && ov02c10->mipi_lanes == 2)
+		pixel_rate = OV02C10_ALT_PLL_PIXEL_RATE;
 
 	ov02c10->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &ov02c10_ctrl_ops,
 						V4L2_CID_PIXEL_RATE, 0,
@@ -607,8 +629,26 @@ static int ov02c10_enable_streams(struct v4l2_subdev *sd,
 
 	reg_sequence = mode->lane_settings[ov02c10->mipi_lanes - 1];
 	sequence_length = mode->lane_settings_length[ov02c10->mipi_lanes - 1];
-	ret = regmap_multi_reg_write(ov02c10->regmap,
-				     reg_sequence, sequence_length);
+	if (alt_pll && ov02c10->mipi_lanes == 2) {
+		for (int i = 0; i < sequence_length; i++) {
+			/* Leave 0x0316 at its reset value, as Windows does */
+			if (reg_sequence[i].reg == 0x0316)
+				continue;
+			ret = regmap_write(ov02c10->regmap, reg_sequence[i].reg,
+					   reg_sequence[i].def);
+			if (ret)
+				break;
+		}
+		if (!ret)
+			ret = regmap_write(ov02c10->regmap, 0x0303,
+					   OV02C10_ALT_PLL_PRE_DIV);
+		if (!ret)
+			ret = regmap_write(ov02c10->regmap, 0x0305,
+					   OV02C10_ALT_PLL_MULT);
+	} else {
+		ret = regmap_multi_reg_write(ov02c10->regmap,
+					     reg_sequence, sequence_length);
+	}
 	if (ret) {
 		dev_err(ov02c10->dev, "failed to write lane settings\n");
 		goto out;
