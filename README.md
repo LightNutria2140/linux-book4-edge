@@ -6,7 +6,6 @@ Thread: https://bugs.launchpad.net/ubuntu-concept/+bug/2084591
 
 (Note: This is the 16" tmp branch. 14" dts can be found [here](https://github.com/zensanp/linux-book4-edge/tree/x1e80100-book4e-7.2-14-tmp))
 
-(Note: The 16" dts was decompiled from the dtb I use and has been rewritten as readable source on top of the 14" board file; it builds to the same device tree.)
 
 (Note: Most links point to zensanp's 14" repo. The features ticked below have been tested on the 16", except where listed under Known issues.)
 
