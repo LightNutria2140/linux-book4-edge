@@ -7,6 +7,12 @@
  * Pass the USB-C PD contract to the EC as the charger input limit.
  * The NP750XQB ACPI ECTC, BATC and ADP1 methods describe the battery
  * register layout used here.
+ * Fn+F1 (Samsung Settings key) is reported as KEY_PROG1 and Fn+F10 ("block
+ * recording") as the microphone mute key.
+ * The fan/performance mode is in the performance_mode sysfs file: the
+ * platform_profile class refuses to load without ACPI, so it is not used.
+ * The EC runs the fan itself and reports its level (0-4) in type 4 event
+ * packets; hwmon fan1_input turns that into the firmware's FAN0 RPM table.
  */
 
 #include <linux/bitops.h>
@@ -14,7 +20,9 @@
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/errno.h>
+#include <linux/hwmon.h>
 #include <linux/i2c.h>
+#include <linux/input.h>
 #include <linux/interrupt.h>
 #include <linux/leds.h>
 #include <linux/minmax.h>
@@ -36,6 +44,19 @@
 #define GALAXYBOOK_EC_CAPACITY		0xb0
 #define GALAXYBOOK_EC_DESIGN_VOLTAGE	0xb4
 #define GALAXYBOOK_EC_CYCLES		0xd0
+
+/* EC event packet: [type, length, code/value, ...] */
+#define GALAXYBOOK_EC_EVENT_TYPE_HOTKEY		0x01
+#define GALAXYBOOK_EC_EVENT_TYPE_FAN		0x04	/* byte 2: fan level 0-4 */
+
+/* FAN0.FANT in the Galaxy Book4 Edge DSDT: RPM for fan levels 1-4 */
+static const unsigned int galaxybook_fan_rpm[] = { 0, 2800, 3300, 3700, 4700 };
+
+/* Hotkey codes, byte 2 of a type 1 packet */
+#define GALAXYBOOK_EC_EVENT_SETTINGS	0x01	/* Fn+F1 */
+#define GALAXYBOOK_EC_EVENT_KBD_BACKLIGHT	0x09	/* Fn+F9 */
+#define GALAXYBOOK_EC_EVENT_BLOCK_RECORDING	0x0a	/* Fn+F10 */
+#define GALAXYBOOK_EC_EVENT_PERFORMANCE	0x0b	/* Fn+F11 */
 
 #define GALAXYBOOK_EC_BAT_PRESENT	BIT(0)
 #define GALAXYBOOK_EC_AC_PRESENT	BIT(2)
@@ -78,7 +99,9 @@ struct samsung_galaxybook_ec {
 	struct power_supply *battery;
 	struct power_supply *ac;
 	struct led_classdev kbd_backlight;
-	struct device *profile_dev;
+	struct input_dev *input;
+	bool profile_ok;	/* the EC accepted a mode at probe */
+	int fan_level;		/* last EC fan level, -1 until the EC reports one */
 	enum platform_profile_option profile;
 	/* Serializes mailbox transactions and cached supply/profile state. */
 	struct mutex lock;
@@ -665,30 +688,123 @@ static int galaxybook_profile_set(struct device *dev,
 	return ret;
 }
 
-static int galaxybook_profile_get(struct device *dev,
-				 enum platform_profile_option *profile)
+/* performance_mode values, in Fn+F11 order */
+static const char * const galaxybook_profile_names[] = {
+	"quiet", "balanced", "performance",
+};
+static const enum platform_profile_option galaxybook_profiles[] = {
+	PLATFORM_PROFILE_QUIET, PLATFORM_PROFILE_BALANCED,
+	PLATFORM_PROFILE_PERFORMANCE,
+};
+
+static int galaxybook_profile_index(enum platform_profile_option profile)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(galaxybook_profiles); i++)
+		if (galaxybook_profiles[i] == profile)
+			return i;
+	return -1;
+}
+
+/* Fn+F11 order: quiet -> balanced -> performance -> quiet */
+static enum platform_profile_option
+galaxybook_profile_next(enum platform_profile_option profile)
+{
+	int i = galaxybook_profile_index(profile);
+
+	return galaxybook_profiles[(i + 1) % ARRAY_SIZE(galaxybook_profiles)];
+}
+
+/* No EC getter exists: this is the last mode the EC accepted. */
+static ssize_t performance_mode_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
 {
 	struct samsung_galaxybook_ec *ec = dev_get_drvdata(dev);
+	int i;
 
-	guard(mutex)(&ec->lock);
-
-	/* No EC profile getter is defined; return the last completed selection. */
-	*profile = ec->profile;
-	return 0;
+	scoped_guard(mutex, &ec->lock)
+		i = galaxybook_profile_index(ec->profile);
+	return sysfs_emit(buf, "%s\n", i < 0 ? "unknown" : galaxybook_profile_names[i]);
 }
 
-static int galaxybook_profile_probe(void *drvdata, unsigned long *choices)
+static ssize_t performance_mode_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
 {
-	__set_bit(PLATFORM_PROFILE_QUIET, choices);
-	__set_bit(PLATFORM_PROFILE_BALANCED, choices);
-	__set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
+	enum platform_profile_option profile;
+	int ret;
+
+	ret = sysfs_match_string(galaxybook_profile_names, buf);
+	if (ret < 0)
+		return ret;
+	profile = galaxybook_profiles[ret];
+
+	ret = galaxybook_profile_set(dev, profile);
+	if (ret)
+		return ret;
+	sysfs_notify(&dev->kobj, NULL, "performance_mode");
+	return count;
+}
+static DEVICE_ATTR_RW(performance_mode);
+
+static ssize_t performance_mode_choices_show(struct device *dev,
+					     struct device_attribute *attr,
+					     char *buf)
+{
+	return sysfs_emit(buf, "quiet balanced performance\n");
+}
+static DEVICE_ATTR_RO(performance_mode_choices);
+
+static struct attribute *galaxybook_ec_attrs[] = {
+	&dev_attr_performance_mode.attr,
+	&dev_attr_performance_mode_choices.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(galaxybook_ec);
+
+static umode_t galaxybook_hwmon_is_visible(const void *data,
+					   enum hwmon_sensor_types type,
+					   u32 attr, int channel)
+{
+	return 0444;
+}
+
+static int galaxybook_hwmon_read(struct device *dev,
+				 enum hwmon_sensor_types type, u32 attr,
+				 int channel, long *val)
+{
+	struct samsung_galaxybook_ec *ec = dev_get_drvdata(dev);
+	int level = READ_ONCE(ec->fan_level);
+
+	if (level < 0)
+		return -ENODATA;	/* no fan event from the EC yet */
+	*val = galaxybook_fan_rpm[level];
 	return 0;
 }
 
-static const struct platform_profile_ops galaxybook_profile_ops = {
-	.probe = galaxybook_profile_probe,
-	.profile_get = galaxybook_profile_get,
-	.profile_set = galaxybook_profile_set,
+static int galaxybook_hwmon_read_string(struct device *dev,
+					enum hwmon_sensor_types type, u32 attr,
+					int channel, const char **str)
+{
+	*str = "EC fan (level)";
+	return 0;
+}
+
+static const struct hwmon_ops galaxybook_hwmon_ops = {
+	.is_visible = galaxybook_hwmon_is_visible,
+	.read = galaxybook_hwmon_read,
+	.read_string = galaxybook_hwmon_read_string,
+};
+
+static const struct hwmon_channel_info * const galaxybook_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(fan, HWMON_F_INPUT | HWMON_F_LABEL),
+	NULL
+};
+
+static const struct hwmon_chip_info galaxybook_hwmon_chip = {
+	.ops = &galaxybook_hwmon_ops,
+	.info = galaxybook_hwmon_info,
 };
 
 static bool galaxybook_ec_handle_event(struct samsung_galaxybook_ec *ec)
@@ -709,20 +825,64 @@ static bool galaxybook_ec_handle_event(struct samsung_galaxybook_ec *ec)
 		return false;
 	}
 
-	if (event[0] != 0x01)
+	dev_dbg(&ec->client->dev, "EC event: %*ph\n", (int)sizeof(event), event);
+
+	if (event[0] == GALAXYBOOK_EC_EVENT_TYPE_FAN) {
+		/* FAN0._FST treats level 5 as 4 */
+		WRITE_ONCE(ec->fan_level, min_t(int, event[2], 4));
+		return true;
+	}
+
+	if (event[0] != GALAXYBOOK_EC_EVENT_TYPE_HOTKEY)
 		return false;
 
-	if (event[2] == 0x0b) {
-		if (ec->profile_dev) {
-    // platform_profile_cycle bypassed
-			if (ret)
-				dev_warn_ratelimited(&ec->client->dev,
-						     "failed to cycle platform profile: %d\n", ret);
+	/*
+	 * Fn+F10 carries no on/off state (byte 4 is always 1), so leave the
+	 * state to userspace: desktops mute the microphone and show an
+	 * on-screen indicator for KEY_MICMUTE.
+	 */
+	if (event[2] == GALAXYBOOK_EC_EVENT_BLOCK_RECORDING) {
+		if (ec->input) {
+			input_report_key(ec->input, KEY_MICMUTE, 1);
+			input_sync(ec->input);
+			input_report_key(ec->input, KEY_MICMUTE, 0);
+			input_sync(ec->input);
 		}
 		return true;
 	}
 
-	if (event[2] == 0x09) {
+	/*
+	 * Fn+F1 opens Samsung Settings on Windows. KEY_PROG1 rather than
+	 * KEY_CONFIG, which desktops already bind to their own settings app.
+	 */
+	if (event[2] == GALAXYBOOK_EC_EVENT_SETTINGS) {
+		if (ec->input) {
+			input_report_key(ec->input, KEY_PROG1, 1);
+			input_sync(ec->input);
+			input_report_key(ec->input, KEY_PROG1, 0);
+			input_sync(ec->input);
+		}
+		return true;
+	}
+
+	if (event[2] == GALAXYBOOK_EC_EVENT_PERFORMANCE) {
+		if (ec->profile_ok) {
+			enum platform_profile_option next;
+
+			scoped_guard(mutex, &ec->lock)
+				next = galaxybook_profile_next(ec->profile);
+			ret = galaxybook_profile_set(&ec->client->dev, next);
+			if (ret)
+				dev_warn_ratelimited(&ec->client->dev,
+						     "failed to set performance mode: %d\n", ret);
+			else
+				sysfs_notify(&ec->client->dev.kobj, NULL,
+					     "performance_mode");
+		}
+		return true;
+	}
+
+	if (event[2] == GALAXYBOOK_EC_EVENT_KBD_BACKLIGHT) {
 		if (ec->kbd_backlight.dev) {
 			brightness = (ec->kbd_backlight.brightness + 1) %
 				     (ec->kbd_backlight.max_brightness + 1);
@@ -807,6 +967,7 @@ static int samsung_galaxybook_ec_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	ec->client = client;
+	ec->fan_level = -1;
 	mutex_init(&ec->lock);
 
 	ret = galaxybook_battery_refresh(ec, &ec->data);
@@ -871,16 +1032,39 @@ static int samsung_galaxybook_ec_probe(struct i2c_client *client)
         }
 	}
 
+	ec->input = devm_input_allocate_device(&client->dev);
+	if (!ec->input)
+		return -ENOMEM;
+	ec->input->name = "Samsung Galaxy Book EC hotkeys";
+	ec->input->phys = "samsung-galaxybook-ec/input0";
+	ec->input->id.bustype = BUS_I2C;
+	input_set_capability(ec->input, EV_KEY, KEY_MICMUTE);
+	input_set_capability(ec->input, EV_KEY, KEY_PROG1);
+	ret = input_register_device(ec->input);
+	if (ret)
+		return dev_err_probe(&client->dev, ret,
+				     "failed to register hotkey input device\n");
+
 	i2c_set_clientdata(client, ec);
+
+	if (ec->events) {
+		struct device *hwmon;
+
+		hwmon = devm_hwmon_device_register_with_info(&client->dev,
+							     "samsung_galaxybook_ec",
+							     ec, &galaxybook_hwmon_chip,
+							     NULL);
+		if (IS_ERR(hwmon))
+			dev_warn(&client->dev, "fan speed unavailable: %ld\n",
+				 PTR_ERR(hwmon));
+	}
 
 	/* Establish a known fan policy before exposing the cached profile. */
 	ret = galaxybook_profile_set(&client->dev, PLATFORM_PROFILE_BALANCED);
-	if (!ret) {
-    /* Bypassed platform_profile registration */
-    ec->profile_dev = NULL;
-	} else {
-		dev_warn(&client->dev, "platform profiles unavailable: %d\n", ret);
-	}
+	if (!ret)
+		ec->profile_ok = true;
+	else
+		dev_warn(&client->dev, "performance modes unavailable: %d\n", ret);
 	ret = devm_request_threaded_irq(&client->dev, client->irq, NULL,
 					galaxybook_ec_irq_thread, IRQF_ONESHOT,
 					dev_name(&client->dev), ec);
@@ -919,6 +1103,16 @@ static int samsung_galaxybook_ec_resume(struct device *dev)
 		ec->sent_mv = 0;
 	}
 	schedule_work(&ec->charger_work);
+
+	/* Re-send the chosen fan/performance mode in case the EC reset it. */
+	if (ec->profile_ok) {
+		enum platform_profile_option profile;
+
+		scoped_guard(mutex, &ec->lock)
+			profile = ec->profile;
+		if (galaxybook_profile_set(dev, profile))
+			dev_warn(dev, "failed to restore performance mode\n");
+	}
 	return 0;
 }
 
@@ -936,6 +1130,7 @@ static struct i2c_driver samsung_galaxybook_ec_driver = {
 		.name = "samsung-galaxybook-ec",
 		.of_match_table = samsung_galaxybook_ec_of_match,
 		.pm = pm_sleep_ptr(&samsung_galaxybook_ec_pm),
+		.dev_groups = galaxybook_ec_groups,
 	},
 	.probe = samsung_galaxybook_ec_probe,
 };
