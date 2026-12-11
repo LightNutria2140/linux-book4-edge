@@ -4,19 +4,24 @@
  * Copyright (c) 2025 Kirill A. Korinsky <kirill@korins.ky>
  * Copyright (c) 2025 Valentin Manea <valentin.manea@mrs.ro>
  *
- * Samsung Galaxy Book4 Edge 16".
+ * Samsung Galaxy Book4 Edge 16" with the camera enabled.
  *
- * Written as source from the decompiled 16" dtb (same device tree, checked
- * node by node with phandles resolved). It is the 14" board file
- * (x1e80100-samsung-galaxy-book4-edge.dts) plus the 16" differences:
+ * Readable source for experiments/camera.dts: it builds to the same device
+ * tree (checked node by node, with phandles resolved). It is the 14" board
+ * file (x1e80100-samsung-galaxy-book4-edge.dts) plus the 16" differences:
  *  - USB-C: two Samsung S2MM006 PD controllers instead of pmic-glink
  *  - Samsung EC (battery, AC, keyboard backlight, hotkeys) on i2c0
  *  - touchpad at 0x50, touchscreen interrupt on gpio34
  *  - HDMI through a Realtek RTD2171 DP-to-HDMI bridge, PWM backlight node
  *  - speakers disabled (no speaker protection yet), no DMICs
- *  - camera (OV02C10 on CCI0); CCI1 removed
+ *  - one camera: CCI1 removed
  *  - a few SoC-level values from the older hamoa.dtsi that the 16" dtb was
  *    built from (marked "older hamoa.dtsi")
+ *
+ * Build from the top of the kernel tree:
+ *   make qcom/x1e80100-samsung-galaxy-book4-edge-16.dtb
+ * EL2 (KVM) variant, this file + x1-el2.dtso (see el2/README.md):
+ *   make qcom/x1e80100-samsung-galaxy-book4-edge-16-el2.dtb
  */
 
 /dts-v1/;
