@@ -46,7 +46,6 @@ echo "options ov02c10 alt_pll=1" | sudo tee /etc/modprobe.d/ov02c10-book4e16.con
 libcamera also needs patches (upstream has no OV02C10 support, checked up to v0.8.0), a tuning file and two settings files. These are in the [libcamera](libcamera/) folder, for libcamera 0.7.2 and 0.8.0. Test with libcamera's `cam` tool, not `v4l2-ctl` (raw v4l2 streaming never powers the CSI PHY).
 
 ## Known issues
-- Non-official chargers: the first PD request can time out (-110) and leave the port at 5 V. The samsung-emuec driver in this tree retries the request (3 attempts, 5 s timeout); with it a 65 W Anker charger gets 20 V / 3.25 A.Charging current with non-official chargers is not measured yet.
 - Camera: grainy in dim light (libcamera's software ISP has no noise reduction) and darker corners (no lens shading correction).
 
 ## Installation
