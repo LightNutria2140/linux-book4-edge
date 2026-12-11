@@ -38,6 +38,7 @@
 #define S2MM006_REG_PD_STATUS2		0x14
 #define S2MM006_REG_PD_STATUS3		0x1a
 #define S2MM006_REG_SWITCH_STATUS	0x1c
+#define S2MM006_REG_ROLE_SWAP		0x25
 #define S2MM006_REG_SWITCH_COMMAND	0x4e
 #define S2MM006_REG_TX_STATUS		0x50
 #define S2MM006_REG_DP_PIN_ASSIGN	0x51
@@ -62,6 +63,7 @@
 #define S2MM006_DP_CONFIG_RECEIVED	BIT(6)
 #define S2MM006_DP_ATTENTION_RECEIVED	BIT(7)
 #define S2MM006_ENTER_USB_SUCCESS	(2 << 2)
+#define S2MM006_ROLE_SWAP_PR		BIT(4)
 #define S2MM006_MAX_CHARGE_MW		65000
 #define S2MM006_MAX_CHARGE_MV		20000
 /*
@@ -72,6 +74,19 @@
 #define S2MM006_PD_REQUEST_TIMEOUT_MS	5000
 #define S2MM006_PD_REQUEST_ATTEMPTS	3
 #define S2MM006_PD_RETRY_DELAY_MS	1000
+/*
+ * After a dock swapped power roles itself, the chip ignored the first
+ * consumer switch command and VBUS never reached the charger. Windows
+ * resends the switch command up to five times.
+ */
+#define S2MM006_SWITCH_ATTEMPTS		5
+/* Windows asks a partner to source power a few seconds after attach. */
+#define S2MM006_PR_SWAP_DELAY_MS	3000
+
+static bool auto_pr_swap = true;
+module_param(auto_pr_swap, bool, 0644);
+MODULE_PARM_DESC(auto_pr_swap,
+		 "Ask a DisplayPort dock or monitor we power to power us instead (default: true)");
 
 enum samsung_emuec_mode {
 	SAMSUNG_EMUEC_MODE_NONE,
@@ -113,6 +128,9 @@ struct samsung_emuec {
 	u8 dp_pin;
 	u8 pd_attempts;
 	u8 caps_retries;
+	u8 switch_attempts;
+	bool pr_swap_requested;
+	unsigned long attach_time;
 };
 
 static int samsung_emuec_read(struct samsung_emuec *pdic, u16 reg,
@@ -279,6 +297,8 @@ static void samsung_emuec_detach(struct samsung_emuec *pdic)
 	pdic->usb_mode = USB_MODE_NONE;
 	pdic->caps_retries = 0;
 	pdic->attempted_mode = SAMSUNG_EMUEC_MODE_NONE;
+	pdic->switch_attempts = 0;
+	pdic->pr_swap_requested = false;
 	pdic->voltage_uv = 0;
 	pdic->current_ua = 0;
 	if (pdic->psy)
@@ -749,6 +769,54 @@ static int samsung_emuec_register_bridge(struct samsung_emuec *pdic)
 	return devm_drm_bridge_add(dev, bridge);
 }
 
+/*
+ * A PD power role swap keeps the cable attached and the data role as it was:
+ * keep USB and DisplayPort up and only forget the old power contract.
+ */
+static void samsung_emuec_power_role_changed(struct samsung_emuec *pdic,
+					     enum typec_role power_role)
+{
+	usb_power_delivery_unregister_capabilities(pdic->source_caps);
+	pdic->source_caps = NULL;
+	if (pdic->partner_pd) {
+		typec_partner_set_usb_power_delivery(pdic->partner, NULL);
+		usb_power_delivery_unregister(pdic->partner_pd);
+		pdic->partner_pd = NULL;
+	}
+
+	dev_info(&pdic->client->dev, "power role swapped to %s\n",
+		 power_role == TYPEC_SINK ? "sink" : "source");
+	pdic->power_role = power_role;
+	pdic->pd_attempts = 0;
+	pdic->caps_retries = 0;
+	pdic->voltage_uv = 0;
+	pdic->current_ua = 0;
+	typec_set_pwr_opmode(pdic->port, TYPEC_PWR_MODE_USB);
+	power_supply_changed(pdic->psy);
+}
+
+static void samsung_emuec_request_pr_swap(struct samsung_emuec *pdic)
+{
+	u8 value;
+	int ret;
+
+	pdic->pr_swap_requested = true;
+
+	ret = samsung_emuec_read(pdic, S2MM006_REG_ROLE_SWAP, &value,
+				 sizeof(value));
+	if (!ret) {
+		value |= S2MM006_ROLE_SWAP_PR;
+		ret = samsung_emuec_write(pdic, S2MM006_REG_ROLE_SWAP, &value,
+					  sizeof(value));
+	}
+	if (ret)
+		dev_warn(&pdic->client->dev,
+			 "failed to request power role swap: %d\n", ret);
+	else
+		dev_info(&pdic->client->dev,
+			 "asked the partner to supply power (PR_Swap)\n");
+}
+
 static void samsung_emuec_sync(struct work_struct *work)
 {
 	struct samsung_emuec *pdic = container_of(to_delayed_work(work),
@@ -813,10 +881,15 @@ static void samsung_emuec_sync(struct work_struct *work)
 		  S2MM006_PROVIDER_COMMAND : S2MM006_CONSUMER_COMMAND;
 	status_bit = mode == SAMSUNG_EMUEC_MODE_PROVIDER ? BIT(0) : BIT(1);
 
-	if (pdic->attempted_mode != mode)
+	if (pdic->attempted_mode != mode) {
 		pdic->attempted_mode = SAMSUNG_EMUEC_MODE_NONE;
+		pdic->switch_attempts = 0;
+	}
 
-	if (!(sw & status_bit) && pdic->attempted_mode != mode) {
+	/* Resend while the path stays off, as the Windows driver does. */
+	if (!(sw & status_bit) &&
+	    pdic->switch_attempts < S2MM006_SWITCH_ATTEMPTS) {
+		pdic->switch_attempts++;
 		ret = samsung_emuec_write(pdic, S2MM006_REG_SWITCH_COMMAND,
 					 &command, sizeof(command));
 		if (ret)
@@ -826,6 +899,12 @@ static void samsung_emuec_sync(struct work_struct *work)
 				 "provider" : "consumer", ret);
 		else
 			pdic->attempted_mode = mode;
+		if (pdic->switch_attempts > 1)
+			dev_info(&pdic->client->dev,
+				 "%s path still off, resent switch command (%u/%u)\n",
+				 mode == SAMSUNG_EMUEC_MODE_PROVIDER ?
+				 "provider" : "consumer",
+				 pdic->switch_attempts, S2MM006_SWITCH_ATTEMPTS);
 	}
 
 	if (!(sw & status_bit) ||
@@ -837,9 +916,10 @@ static void samsung_emuec_sync(struct work_struct *work)
 		return;
 	}
 
-	if (pdic->attached && (pdic->power_role != power_role ||
-			       pdic->data_role != data_role))
+	if (pdic->attached && pdic->data_role != data_role)
 		samsung_emuec_detach(pdic);
+	else if (pdic->attached && pdic->power_role != power_role)
+		samsung_emuec_power_role_changed(pdic, power_role);
 
 	if (!pdic->attached) {
 		partner_desc.usb_pd = power_role == TYPEC_SINK;
@@ -854,6 +934,7 @@ static void samsung_emuec_sync(struct work_struct *work)
 		}
 
 		pdic->attached = true;
+		pdic->attach_time = jiffies;
 		pdic->power_role = power_role;
 		pdic->data_role = data_role;
 		typec_port_set_usb_mode(pdic->port, USB_MODE_NONE);
@@ -919,6 +1000,13 @@ static void samsung_emuec_sync(struct work_struct *work)
 
 	if (power_role == TYPEC_SINK && consumer_path_active)
 		samsung_emuec_update_pd(pdic);
+
+	/* A dock or monitor that we power may be able to power us instead. */
+	if (auto_pr_swap && power_role == TYPEC_SOURCE && pdic->dp_active &&
+	    !pdic->pr_swap_requested &&
+	    time_after(jiffies, pdic->attach_time +
+			       msecs_to_jiffies(S2MM006_PR_SWAP_DELAY_MS)))
+		samsung_emuec_request_pr_swap(pdic);
 
 	if (pdic->dp_active)
 		mod_delayed_work(system_dfl_wq, &pdic->work,
