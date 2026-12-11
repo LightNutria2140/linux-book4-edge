@@ -31,6 +31,8 @@ Supported features:
 - [x] Sleep - Does it work? [Yes]. Does it save power? [Not really].
 - [x] Webcam - camera nodes adapted from the [15.6" X1P42100 Book4 Edge (X1 Plus)](https://github.com/ciscobugger/book4-edge-linux), now in the main 16" dtb
   - [x] Webcam shows a picture - needs the `ov02c10` driver from this tree loaded with `alt_pll=1` and a patched libcamera, see [Camera](#camera)
+  - [x] Now you can block your camera so no surprise when an app uses your camera and the indicator light works (Also the mic block works so i might block you external mic but the app lets you block specfic like camera or mic)
+- [x] Fan control now works just make sure you also get the app so you know whats it set to https://github.com/LightNutria2140/book4e-settings
 
 ## How to use
 See [Installation](#installation) below. In short: build everything in WSL on the laptop, then install it from Linux with one script.
