@@ -5,7 +5,7 @@ Linux & DTS to allow booting on the X1E80100 Samsung Galaxy Book4 Edge, derived 
 Thread: https://bugs.launchpad.net/ubuntu-concept/+bug/2084591
 
 (Note: This is the 16" tmp branch. 14" dts can be found [here](https://github.com/zensanp/linux-book4-edge/tree/x1e80100-book4e-7.2-14-tmp))
-
+##if i get the time will update the install script to include the setup for el2 support
 
 (Note: Most links point to zensanp's 14" repo. The features ticked below have been tested on the 16", except where listed under Known issues.)
 
