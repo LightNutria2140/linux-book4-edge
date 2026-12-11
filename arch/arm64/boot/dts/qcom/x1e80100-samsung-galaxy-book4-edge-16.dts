@@ -1651,7 +1651,23 @@
 	};
 };
 
-/* MP0 goes to the USB-A port(USB3) and FPC */
+/* Fingerprint reader: EgisTec ETU905A80-E (1c7a:05a1), on usb_2 through eusb5_repeater */
+&usb_2 {
+	dr_mode = "host";
+
+	status = "okay";
+};
+
+&usb_2_hsphy {
+	vdd-supply = <&vreg_l2e_0p8>;
+	vdda12-supply = <&vreg_l3e_1p2>;
+
+	phys = <&eusb5_repeater>;
+
+	status = "okay";
+};
+
+/* MP0 goes to the USB-A port(USB3) */
 &usb_mp {
 	status = "okay";
 
