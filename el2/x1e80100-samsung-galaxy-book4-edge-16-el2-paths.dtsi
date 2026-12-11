@@ -1,0 +1,39 @@
+/*
+ * EL2 changes for an already built Galaxy Book4 Edge 16" dtb that has no labels
+ * (for example one decompiled with dtc): upstream x1-el2.dtso written with node
+ * paths. Prefer `make qcom/x1e80100-samsung-galaxy-book4-edge-16-el2.dtb`.
+ * Usage: dtc -I dtb -O dts -o base.dts your.dtb; cat base.dts this-file > el2.dts;
+ *        dtc -I dts -O dtb -o your-el2.dtb el2.dts
+ */
+&{/soc@0} {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	dma-ranges = <0 0 0 0 0x100 0>;
+	ranges = <0 0 0 0 0x100 0>;
+};
+&{/soc@0/watchdog@17410000} { status = "okay"; };			/* apss_watchdog */
+&{/soc@0/gpu@3d00000/zap-shader} { status = "disabled"; };		/* gpu_zap_shader */
+&{/soc@0/video-codec@aa00000} {						/* iris */
+	video-firmware {
+		iommus = <&{/soc@0/iommu@15000000} 0x1942 0x0>;
+	};
+};
+&{/soc@0/pcie@1bd0000} {						/* pcie3 */
+	iommu-map = <0 &{/soc@0/iommu@15400000} 0x30000 0x10000>;
+	msi-map = <0 &{/soc@0/interrupt-controller@17000000/msi-controller@17040000} 0xb0000 0x10000>;
+};
+&{/soc@0/pci@1c08000} {							/* pcie4 */
+	iommu-map = <0 &{/soc@0/iommu@15400000} 0x40000 0x10000>;
+};
+&{/soc@0/pci@1c00000} {							/* pcie5 */
+	iommu-map = <0 &{/soc@0/iommu@15400000} 0x50000 0x10000>;
+	msi-map = <0 &{/soc@0/interrupt-controller@17000000/msi-controller@17040000} 0xd0000 0x10000>;
+};
+&{/soc@0/pci@1bf8000} {							/* pcie6a */
+	iommu-map = <0 &{/soc@0/iommu@15400000} 0x60000 0x10000>;
+};
+&{/soc@0/iommu@15400000} { status = "okay"; };				/* pcie_smmu */
+&{/soc@0/remoteproc@6800000} { qcom,broken-reset; };			/* remoteproc_adsp */
+&{/soc@0/remoteproc@32300000} { qcom,broken-reset; };			/* remoteproc_cdsp */
+&{/soc@0/watchdog@1c840000} { status = "disabled"; };			/* sbsa_watchdog (Gunyah) */
+&{/firmware/scm} { qcom,shm-bridge-vmid = <0xffffffff>; };		/* QCOM_SCM_VMID_SELF_OWNER */
