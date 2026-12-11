@@ -32,6 +32,7 @@
 #include <dt-bindings/input/gpio-keys.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 
@@ -142,10 +143,15 @@
 	leds {
 		compatible = "gpio-leds";
 
-		keyboard-backlight {
-			label = "kbd_backlight";
-			gpios = <&tlmm 115 GPIO_ACTIVE_HIGH>;
-			default-state = "on";
+		pinctrl-0 = <&cam_indicator_en>;
+		pinctrl-names = "default";
+
+		/* Blue light next to the camera, lit by the camera driver while streaming */
+		privacy_led: privacy-led {
+			function = LED_FUNCTION_INDICATOR;
+			color = <LED_COLOR_ID_BLUE>;
+			gpios = <&tlmm 110 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
 		};
 	};
 
@@ -1038,6 +1044,9 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_rgb_default>;
 
+		leds = <&privacy_led>;
+		led-names = "privacy";
+
 		clocks = <&camcc CAM_CC_MCLK4_CLK>;
 		assigned-clocks = <&camcc CAM_CC_MCLK4_CLK>;
 		assigned-clock-rates = <19200000>;
@@ -1468,6 +1477,13 @@
 		output-low;
 	};
 
+	cam_indicator_en: cam-indicator-en-state {
+		pins = "gpio110";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	cam_rgb_default: cam-rgb-default-state {
 		mclk-pins {
 			/* cam_aon_mclk4 */
@@ -1483,6 +1499,18 @@
 			drive-strength = <2>;
 			bias-disable;
 		};
+	};
+
+	/*
+	 * gpio115 enables the keyboard backlight; the EC sets its level
+	 * (samsung-galaxybook::kbd_backlight). Held on here rather than exposed
+	 * as an on/off "kbd_backlight" LED that UPower would pick over the EC's.
+	 */
+	kbd-backlight-en-hog {
+		gpio-hog;
+		gpios = <115 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "kbd-backlight-en";
 	};
 
 	/* gpio96 and gpio99 power the camera sensor */
