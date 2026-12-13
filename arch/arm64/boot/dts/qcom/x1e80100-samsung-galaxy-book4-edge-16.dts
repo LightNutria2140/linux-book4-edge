@@ -167,6 +167,12 @@
 	/* No speaker DAI link: speakers stay off until there is speaker protection. */
 	sound {
 		compatible = "qcom,x1e80100-sndcard";
+		/* Also picks the DSP topology: qcom/x1e80100/X1E80100-CRD-tplg.bin */
+		model = "X1E80100-CRD";
+		audio-routing = "IN1_HPHL", "HPHL_OUT",
+				"IN2_HPHR", "HPHR_OUT",
+				"AMIC2", "MIC BIAS2",
+				"TX SWR_INPUT1", "ADC2_OUTPUT";
 
 		wcd-playback-dai-link {
 			link-name = "WCD Playback";
