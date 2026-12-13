@@ -11,6 +11,10 @@
  * recording") as the microphone mute key.
  * The fan/performance mode is in the performance_mode sysfs file: the
  * platform_profile class refuses to load without ACPI, so it is not used.
+ * The battery charge limit ("Protect battery" in Samsung Settings) is
+ * charge_control_end_threshold. The EC keeps it across restarts but not
+ * across a BIOS reset; Windows sends it again at every start, here that is
+ * left to userspace.
  * The EC runs the fan itself and reports its level (0-4) in type 4 event
  * packets; hwmon fan1_input turns that into the firmware's FAN0 RPM table.
  */
@@ -80,6 +84,19 @@ static const unsigned int galaxybook_fan_rpm[] = { 0, 2800, 3300, 3700, 4700 };
 #define GALAXYBOOK_EC_INPUT_MIN_MA	500
 #define GALAXYBOOK_EC_INPUT_MAX_MA	5000
 
+/*
+ * Extended command 0xe9, as used by the Windows Samsung Settings service (and,
+ * through ACPI, by the x86 samsung-galaxybook driver). Payload: function,
+ * value. The answer is in the first data byte. A limit of 0 means none.
+ */
+#define GALAXYBOOK_EC_CMD_POWER_MANAGEMENT	0xe9
+#define GALAXYBOOK_EC_CHARGE_LIMIT_SET		0x90
+#define GALAXYBOOK_EC_CHARGE_LIMIT_GET		0x91
+#define GALAXYBOOK_EC_CHARGE_LIMIT_SUPPORT	0x92
+#define GALAXYBOOK_EC_CHARGE_LIMIT_SUPPORTED	0xaa
+/* Samsung Settings offers 50-90; some models misbehave below 30. */
+#define GALAXYBOOK_EC_CHARGE_LIMIT_MIN		50
+
 struct galaxybook_battery_data {
 	int status;
 	int present;
@@ -100,6 +117,7 @@ struct samsung_galaxybook_ec {
 	struct power_supply *ac;
 	struct led_classdev kbd_backlight;
 	struct input_dev *input;
+	int charge_limit;	/* percent, 0 = no limit, -1 = not supported */
 	bool profile_ok;	/* the EC accepted a mode at probe */
 	int fan_level;		/* last EC fan level, -1 until the EC reports one */
 	enum platform_profile_option profile;
@@ -280,6 +298,83 @@ static int galaxybook_ec_command(struct samsung_galaxybook_ec *ec, u8 command,
 		return ret < 0 ? ret : -EIO;
 
 	return galaxybook_ec_wait_ready(ec->client);
+}
+
+/* Run a charge limit function and return the EC's answer. Caller holds lock. */
+static int galaxybook_charge_limit_query(struct samsung_galaxybook_ec *ec,
+					 u8 function)
+{
+	u8 value;
+	int ret;
+
+	ret = galaxybook_ec_command(ec, GALAXYBOOK_EC_CMD_POWER_MANAGEMENT,
+				    function, 0);
+	if (ret)
+		return ret;
+	ret = galaxybook_ec_read_mailbox(ec->client, 0xf480, &value);
+	return ret ? ret : value;
+}
+
+/* Returns the limit in percent, 0 for none. Caller holds lock. */
+static int galaxybook_charge_limit_read(struct samsung_galaxybook_ec *ec)
+{
+	int ret = galaxybook_charge_limit_query(ec, GALAXYBOOK_EC_CHARGE_LIMIT_GET);
+
+	return ret > 100 ? -EIO : ret;
+}
+
+static void galaxybook_charge_limit_init(struct samsung_galaxybook_ec *ec)
+{
+	int ret;
+
+	guard(mutex)(&ec->lock);
+
+	ec->charge_limit = -1;
+	ret = galaxybook_charge_limit_query(ec, GALAXYBOOK_EC_CHARGE_LIMIT_SUPPORT);
+	if (ret == GALAXYBOOK_EC_CHARGE_LIMIT_SUPPORTED) {
+		ret = galaxybook_charge_limit_read(ec);
+		if (ret >= 0) {
+			ec->charge_limit = ret;
+			dev_info(&ec->client->dev, "battery charge limit: %d%%\n",
+				 ret ?: 100);
+			return;
+		}
+	}
+	dev_info(&ec->client->dev, "battery charge limit not available (%d)\n", ret);
+}
+
+static int galaxybook_charge_limit_set(struct samsung_galaxybook_ec *ec, int percent)
+{
+	int ret;
+
+	if (percent < GALAXYBOOK_EC_CHARGE_LIMIT_MIN || percent > 100)
+		return -EINVAL;
+	if (percent == 100)
+		percent = 0;
+
+	guard(mutex)(&ec->lock);
+
+	if (percent == ec->charge_limit)
+		return 0;
+
+	/* Samsung Settings turns an active limit off before changing it. */
+	if (percent && ec->charge_limit > 0) {
+		ret = galaxybook_ec_command(ec, GALAXYBOOK_EC_CMD_POWER_MANAGEMENT,
+					    GALAXYBOOK_EC_CHARGE_LIMIT_SET, 0);
+		if (ret)
+			return ret;
+	}
+	ret = galaxybook_ec_command(ec, GALAXYBOOK_EC_CMD_POWER_MANAGEMENT,
+				    GALAXYBOOK_EC_CHARGE_LIMIT_SET, percent);
+	if (ret)
+		return ret;
+
+	/* Report what the EC really uses now. */
+	ret = galaxybook_charge_limit_read(ec);
+	if (ret < 0)
+		return ret;
+	ec->charge_limit = ret;
+	return ret == percent ? 0 : -EIO;
 }
 
 static int galaxybook_pd_contract_find(struct power_supply *psy, void *data)
@@ -531,6 +626,8 @@ static enum power_supply_property galaxybook_battery_properties[] = {
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 	POWER_SUPPLY_PROP_MODEL_NAME,
+	/* Last: left out when the EC has no charge limit. */
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
 
 static int galaxybook_battery_get_property(struct power_supply *psy,
@@ -583,6 +680,11 @@ static int galaxybook_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_MODEL_NAME:
 		val->strval = "Samsung Galaxy Book Battery";
 		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (ec->charge_limit < 0)
+			return -ENODATA;
+		value = ec->charge_limit ?: 100;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -593,6 +695,28 @@ static int galaxybook_battery_get_property(struct power_supply *psy,
 
 	val->intval = value;
 	return 0;
+}
+
+static int galaxybook_battery_set_property(struct power_supply *psy,
+					   enum power_supply_property prop,
+					   const union power_supply_propval *val)
+{
+	struct samsung_galaxybook_ec *ec = power_supply_get_drvdata(psy);
+	int ret;
+
+	if (prop != POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD)
+		return -EINVAL;
+
+	ret = galaxybook_charge_limit_set(ec, val->intval);
+	if (!ret)
+		power_supply_changed(psy);
+	return ret;
+}
+
+static int galaxybook_battery_property_is_writeable(struct power_supply *psy,
+						    enum power_supply_property prop)
+{
+	return prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
 }
 
 static int galaxybook_ac_get_property(struct power_supply *psy,
@@ -624,6 +748,16 @@ static const struct power_supply_desc galaxybook_battery_desc = {
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = galaxybook_battery_properties,
 	.num_properties = ARRAY_SIZE(galaxybook_battery_properties),
+	.get_property = galaxybook_battery_get_property,
+	.set_property = galaxybook_battery_set_property,
+	.property_is_writeable = galaxybook_battery_property_is_writeable,
+};
+
+static const struct power_supply_desc galaxybook_battery_no_limit_desc = {
+	.name = "samsung-galaxybook-battery",
+	.type = POWER_SUPPLY_TYPE_BATTERY,
+	.properties = galaxybook_battery_properties,
+	.num_properties = ARRAY_SIZE(galaxybook_battery_properties) - 1,
 	.get_property = galaxybook_battery_get_property,
 };
 
@@ -973,10 +1107,13 @@ static int samsung_galaxybook_ec_probe(struct i2c_client *client)
 	ret = galaxybook_battery_refresh(ec, &ec->data);
 	if (ret)
 		return dev_err_probe(&client->dev, ret, "failed to read EC battery\n");
+	galaxybook_charge_limit_init(ec);
 
 	cfg.drv_data = ec;
 	cfg.fwnode = dev_fwnode(&client->dev);
 	ec->battery = devm_power_supply_register(&client->dev,
+						  ec->charge_limit < 0 ?
+						  &galaxybook_battery_no_limit_desc :
 						  &galaxybook_battery_desc, &cfg);
 	if (IS_ERR(ec->battery))
 		return dev_err_probe(&client->dev, PTR_ERR(ec->battery),
@@ -1103,6 +1240,19 @@ static int samsung_galaxybook_ec_resume(struct device *dev)
 		ec->sent_mv = 0;
 	}
 	schedule_work(&ec->charger_work);
+
+	/* Put the charge limit back if the EC lost it. */
+	scoped_guard(mutex, &ec->lock) {
+		if (ec->charge_limit >= 0) {
+			int limit = galaxybook_charge_limit_read(ec);
+
+			if (limit >= 0 && limit != ec->charge_limit &&
+			    galaxybook_ec_command(ec, GALAXYBOOK_EC_CMD_POWER_MANAGEMENT,
+						  GALAXYBOOK_EC_CHARGE_LIMIT_SET,
+						  ec->charge_limit))
+				dev_warn(dev, "failed to restore the charge limit\n");
+		}
+	}
 
 	/* Re-send the chosen fan/performance mode in case the EC reset it. */
 	if (ec->profile_ok) {
