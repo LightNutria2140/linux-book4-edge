@@ -11,6 +11,7 @@
 #include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
@@ -100,6 +101,7 @@ struct samsung_emuec {
 	struct delayed_work work;
 	struct work_struct hpd_work;
 	struct device_node *connector;
+	struct gpio_desc *cc_dir_gpio;
 	struct drm_bridge *dp_bridge;
 	struct typec_port *port;
 	struct typec_partner *partner;
@@ -817,6 +819,39 @@ static void samsung_emuec_request_pr_swap(struct samsung_emuec *pdic)
 			 "asked the partner to supply power (PR_Swap)\n");
 }
 
+/*
+ * The CC status register does not always tell which way round the plug is. A
+ * wrong direction leaves USB 2 working but puts the SuperSpeed lanes on the
+ * wrong side. The board has a pin per port that follows the plug.
+ */
+static enum typec_orientation
+samsung_emuec_get_orientation(struct samsung_emuec *pdic, u8 cc)
+{
+	enum typec_orientation orientation, reported;
+	int value;
+
+	reported = (cc >> 4) == 1 ? TYPEC_ORIENTATION_NORMAL :
+		   (cc >> 4) == 2 ? TYPEC_ORIENTATION_REVERSE :
+				    TYPEC_ORIENTATION_NONE;
+	if (!pdic->cc_dir_gpio || reported == TYPEC_ORIENTATION_NONE)
+		return reported;
+
+	/* The plug cannot turn without a detach. */
+	if (pdic->orientation != TYPEC_ORIENTATION_NONE)
+		return pdic->orientation;
+
+	value = gpiod_get_value_cansleep(pdic->cc_dir_gpio);
+	if (value < 0)
+		return reported;
+
+	orientation = value ? TYPEC_ORIENTATION_REVERSE : TYPEC_ORIENTATION_NORMAL;
+	if (orientation != reported)
+		dev_dbg(&pdic->client->dev,
+			"CC status 0x%02x has the wrong plug direction\n", cc);
+
+	return orientation;
+}
+
 static void samsung_emuec_sync(struct work_struct *work)
 {
 	struct samsung_emuec *pdic = container_of(to_delayed_work(work),
@@ -854,9 +889,7 @@ static void samsung_emuec_sync(struct work_struct *work)
 	if (ret)
 		return;
 
-	orientation = (cc >> 4) == 1 ? TYPEC_ORIENTATION_NORMAL :
-		      (cc >> 4) == 2 ? TYPEC_ORIENTATION_REVERSE :
-					  TYPEC_ORIENTATION_NONE;
+	orientation = samsung_emuec_get_orientation(pdic, cc);
 	power_role = pd & BIT(3) ? TYPEC_SOURCE : TYPEC_SINK;
 	data_role = pd & BIT(2) ? TYPEC_HOST : TYPEC_DEVICE;
 	vbus_present = bc & BIT(0);
@@ -1071,6 +1104,11 @@ static int samsung_emuec_probe(struct i2c_client *client)
 				&status, sizeof(status));
 	if (ret)
 		return dev_err_probe(dev, ret, "unable to read PDIC status\n");
+
+	pdic->cc_dir_gpio = devm_gpiod_get_optional(dev, "cc-dir", GPIOD_IN);
+	if (IS_ERR(pdic->cc_dir_gpio))
+		return dev_err_probe(dev, PTR_ERR(pdic->cc_dir_gpio),
+				     "unable to get the plug direction pin\n");
 
 	pdic->connector = of_get_child_by_name(dev->of_node, "connector");
 	if (!pdic->connector)

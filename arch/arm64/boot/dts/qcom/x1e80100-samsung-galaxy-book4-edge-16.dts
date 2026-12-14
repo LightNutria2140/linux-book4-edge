@@ -898,6 +898,7 @@
 		reg = <0x33>;
 
 		interrupts-extended = <&tlmm 38 IRQ_TYPE_LEVEL_LOW>;
+		cc-dir-gpios = <&tlmm 121 GPIO_ACTIVE_HIGH>;
 
 		connector {
 			compatible = "usb-c-connector";
@@ -967,6 +968,7 @@
 		reg = <0x33>;
 
 		interrupts-extended = <&tlmm 93 IRQ_TYPE_LEVEL_LOW>;
+		cc-dir-gpios = <&tlmm 123 GPIO_ACTIVE_HIGH>;
 
 		connector {
 			compatible = "usb-c-connector";
