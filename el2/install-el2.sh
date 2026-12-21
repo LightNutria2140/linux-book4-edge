@@ -5,20 +5,24 @@
 # (Fedora, Debian/Ubuntu, Arch, openSUSE...); tested on Fedora 45.
 #
 # Boot flow it creates (no second USB stick needed):
-#   GRUB "EL2 / KVM: load qebspil + slbounce"
+#   GRUB "<distro> with EL2 / KVM"
 #     -> \EFI\el2\Shell.efi runs \el2boot.nsh (named on its command line: when GRUB
 #        starts the shell, the shell can't find startup.nsh next to itself)
 #     -> load qebspilaa64.efi (starts ADSP/CDSP), load slbounce.efi (EL2 via tcblaunch.exe)
-#     -> the distribution's grubaa64.efi again -> pick "<distro> EL2 (KVM)"
+#     -> \EFI\el2\grubaa64.efi, a copy of the distribution's GRUB -> \EFI\el2\grub.cfg,
+#        which starts "<distro> EL2 (KVM)" by itself after 3 s
+#   With AUTOBOOT=1 the first entry is the default too, so the laptop boots into EL2 on
+#   its own. The normal entries stay in the menu (shown for 5 s).
 #
 # It only ADDS files (and refuses to overwrite files it did not write):
-#   $ESP/EFI/el2/{Shell.efi,slbounce.efi,qebspilaa64.efi,startup.nsh,el2-target.txt}
+#   $ESP/EFI/el2/{Shell.efi,slbounce.efi,qebspilaa64.efi,startup.nsh,el2-target.txt,
+#                 grubaa64.efi,grub.cfg}
 #   $ESP/el2boot.nsh (copy of startup.nsh at the root, which is on the shell's search path)
 #   $ESP/tcblaunch.exe, $ESP/firmware/... (qebspil looks there)
 #   $BOOT/$DTB                     the EL2 device tree, next to the kernel
-#   <grub config dir>/custom.cfg   the two menu entries (grub.cfg sources it via 41_custom;
+#   <grub config dir>/custom.cfg   the EL2 menu entry (grub.cfg sources it via 41_custom;
 #                                  grub.cfg itself is not regenerated). The GRUB menu is
-#                                  shown for 5 s so the entries can be picked.
+#                                  shown for 5 s so the entry can be picked.
 #   only if the GRUB has no "chainloader" built in and no module dir it can use (Fedora's
 #   signed GRUB): $ESP/EFI/<distro>/arm64-efi/ with the GRUB modules
 #
@@ -43,12 +47,16 @@
 #   UPDATE_GRUB=1  if the ESP's grubaa64.efi is not GRUB_EFI (an older GRUB left on the
 #            ESP), replace it with GRUB_EFI; the old one is kept as grubaa64.efi.before-el2
 #            and put back by "remove"
+#   AUTOBOOT=1     make EL2 the default boot; AUTOBOOT=0 turns that off again. Without it,
+#            a rerun keeps what is set (first install: off). EL2 is only the default while its
+#            kernel exists, and "grub-reboot <entry>" still wins for one boot.
 #   FORCE_MODS=1   copy the GRUB modules even if the GRUB seems to have chainloader
 #
 # Run it again after installing a new kernel (KVER) or a GRUB update: it refreshes
 # its own files, including the GRUB modules.
 #
 #   sudo EL2_DTB=... bash install-el2.sh                 install / refresh
+#   sudo EL2_DTB=... AUTOBOOT=1 bash install-el2.sh      same, and boot EL2 by default
 #   sudo EL2_DTB=... UPDATE_GRUB=1 bash install-el2.sh   same, updating an old ESP GRUB
 #   sudo bash install-el2.sh remove                      remove everything it added
 set -euo pipefail
@@ -125,7 +133,7 @@ ours() { [ ! -e "$1" ] || grep -q -e "$TAG" -e "book4e-patches/el2" "$1"; }
 
 if [ "${1:-}" = remove ]; then
 	for d in $CFGDIRS; do ours "$d/custom.cfg" && rm -fv "$d/custom.cfg"; done
-	rm -fv "$ESP"/EFI/el2/{Shell.efi,slbounce.efi,qebspilaa64.efi,startup.nsh,el2-target.txt}
+	rm -fv "$ESP"/EFI/el2/{Shell.efi,slbounce.efi,qebspilaa64.efi,startup.nsh,el2-target.txt,grubaa64.efi,grub.cfg}
 	rmdir -v "$ESP/EFI/el2" 2>/dev/null || true
 	rm -fv "$ESP/tcblaunch.exe" "$BOOT/$DTB"
 	grep -qs book4e-el2 "$ESP/el2boot.nsh" && rm -fv "$ESP/el2boot.nsh"
@@ -176,6 +184,17 @@ if [ -n "$MODDIRS" ]; then
 		exit 1
 	done
 fi
+# The GRUB copy in \EFI\el2 must be able to tell where it was started from: Fedora's reads the
+# grub.cfg next to itself (fw_path), others set $cmdpath, which custom.cfg checks.
+SECOND=$GRUBEFI_PATH
+case " $NEWGRUB " in *" $GRUBEFI_PATH "*) SECOND=$GRUB_EFI ;; esac
+grep -aq -e fw_path -e cmdpath "$SECOND" || { echo "STOP: $SECOND knows neither fw_path nor cmdpath, so it can't find the EL2 menu"; exit 1; }
+# keep the current autoboot choice on a rerun
+if [ -z "${AUTOBOOT:-}" ]; then
+	AUTOBOOT=0
+	for d in $CFGDIRS; do grep -qs '^set book4e_autoboot=1' "$d/custom.cfg" && AUTOBOOT=1; done
+fi
+case "$AUTOBOOT" in 0|1) ;; *) echo "STOP: AUTOBOOT must be 0 or 1"; exit 1 ;; esac
 case "$CMDLINE" in *root=*) ;; *) echo "STOP: CMDLINE has no root="; exit 1 ;; esac
 CMDLINE="$(echo "$CMDLINE" | sed 's/ *id_aa64mmfr0.ecv=1//') id_aa64mmfr0.ecv=1"
 
@@ -194,6 +213,7 @@ echo "   kernel: ($KFS_UUID)$KPATH/$KERNEL + $INITRD, KVER=$KVER"
 echo "   GRUB config dir(s):$CFGDIRS"
 [ -n "$MODDIRS" ] && echo "   GRUB modules for chainloader ->$MODDIRS"
 echo "   options: $CMDLINE"
+[ "$AUTOBOOT" = 1 ] && echo "   EL2 is the default boot (AUTOBOOT=1)" || echo "   EL2 is not the default boot (AUTOBOOT=1 changes that)"
 
 echo "== copying"
 for g in $NEWGRUB; do
@@ -209,6 +229,7 @@ done
 mkdir -p "$ESP/EFI/el2"
 cp "$SHELL_EFI" "$ESP/EFI/el2/Shell.efi"
 cp "$SRC/slbounce.efi" "$ESP/EFI/el2/"
+cp "$SECOND" "$ESP/EFI/el2/grubaa64.efi"
 [ -f "$SRC/qebspilaa64.efi" ] && cp "$SRC/qebspilaa64.efi" "$ESP/EFI/el2/"
 NSH=$(mktemp)
 sed "s|@GRUBEFI@|$(printf '%s' "$GRUBEFI_SHELL" | sed 's/\\/\\\\/g')|" "$HERE/startup.nsh" > "$NSH"
@@ -218,13 +239,74 @@ cp "$SRC/tcblaunch.exe" "$ESP/tcblaunch.exe"
 if [ -d "$SRC/firmware" ]; then mkdir -p "$ESP/firmware"; cp -r "$SRC/firmware/." "$ESP/firmware/"; fi
 cp "$EL2_DTB" "$BOOT/$DTB"; chmod 0644 "$BOOT/$DTB"
 
+# The main grub.cfg, for "normal menu" in the EL2 menu: the first config dir, as GRUB sees it
+MAINDIR=${CFGDIRS# }; MAINDIR=${MAINDIR%% *}
+case "$MAINDIR/" in
+	"$(cd "$ESP" && pwd -P)"/*) MAIN_UUID=$ESP_UUID; MAIN_MOD=fat; MAIN_CFG=${MAINDIR#"$(cd "$ESP" && pwd -P)"}/grub.cfg ;;
+	*) MAIN_UUID=$KFS_UUID; MAIN_MOD=$KFS_MOD; MAIN_CFG=$KPATH${MAINDIR#"$(cd "$BOOT" && pwd -P)"}/grub.cfg ;;
+esac
+
+# --- second GRUB: \EFI\el2\grub.cfg
 CFG=$(mktemp)
 cat > "$CFG" <<EOF
-$TAG: EL2/KVM entries for the Galaxy Book4 Edge 16 (el2/README.md). Delete this file to remove them.
-# Show the menu so the EL2 entries can be picked (the default entry is not changed).
+$TAG: menu of the GRUB that the EL2 loader starts after slbounce (el2/README.md)
+insmod part_gpt
+insmod fat
+${KFS_MOD:+insmod $KFS_MOD}
+set book4e_second=1
+export book4e_second
+set timeout_style=menu
+set timeout=3
+set default=book4e-el2-kernel
+search --no-floppy --fs-uuid --set=book4e_k $KFS_UUID
+if [ ! -f (\$book4e_k)$KPATH/$KERNEL -o ! -f (\$book4e_k)$KPATH/$INITRD -o ! -f (\$book4e_k)$KPATH/$DTB ]; then
+	echo "EL2: $KERNEL, its initramfs or the EL2 dtb is gone; run install-el2.sh again."
+	set default=book4e-normal
+fi
+menuentry '$NAME EL2 (KVM) $KVER' --id book4e-el2-kernel {
+	set gfxpayload=keep
+	search --no-floppy --fs-uuid --set=root $KFS_UUID
+	linux $KPATH/$KERNEL $CMDLINE
+	initrd $KPATH/$INITRD
+	devicetree $KPATH/$DTB
+}
+menuentry 'Normal GRUB menu (without EL2)' --id book4e-normal {
+	insmod ${MAIN_MOD:-part_gpt}
+	search --no-floppy --fs-uuid --set=root $MAIN_UUID
+	configfile $MAIN_CFG
+}
+EOF
+cp "$CFG" "$ESP/EFI/el2/grub.cfg"
+
+# --- first GRUB: custom.cfg
+cat > "$CFG" <<EOF
+$TAG: EL2/KVM entry for the Galaxy Book4 Edge 16 (el2/README.md). Delete this file to remove it.
+set book4e_autoboot=$AUTOBOOT
+insmod part_gpt
+insmod fat
+${KFS_MOD:+insmod $KFS_MOD}
+search --no-floppy --fs-uuid --set=book4e_esp $ESP_UUID
+search --no-floppy --fs-uuid --set=book4e_k $KFS_UUID
+# Started by the EL2 loader (a GRUB that reads this config from everywhere): its own menu.
+if [ -z "\$book4e_second" ]; then
+	if [ "\$cmdpath" = "(\$book4e_esp)/EFI/el2" -o "\$cmdpath" = "(\$book4e_esp)/EFI/EL2" ]; then
+		configfile (\$book4e_esp)/EFI/el2/grub.cfg
+	fi
+fi
+# Show the menu so another entry can be picked.
 set timeout_style=menu
 if [ "\${timeout}" = 0 -o "\${timeout}" = 1 ]; then set timeout=5; fi
-menuentry 'EL2 / KVM: load qebspil + slbounce (then pick $NAME EL2)' {
+# EL2 by default: not after the EL2 loader, not over a one-time "grub-reboot" choice, and
+# only while its kernel and loader are there (a removed kernel falls back to a normal boot).
+if [ "\$book4e_autoboot" = 1 -a -z "\$book4e_second" -a -z "\$boot_once" ]; then
+	if [ -f (\$book4e_k)$KPATH/$KERNEL -a -f (\$book4e_k)$KPATH/$INITRD -a -f (\$book4e_k)$KPATH/$DTB ]; then
+		if [ -f (\$book4e_esp)/EFI/el2/grubaa64.efi -a -f (\$book4e_esp)/EFI/el2/Shell.efi ]; then
+			set default=book4e-el2
+			if [ "\${timeout}" = -1 ]; then set timeout=5; fi
+		fi
+	fi
+fi
+menuentry '$NAME with EL2 / KVM ($KVER)' --id book4e-el2 {
 	insmod part_gpt
 	insmod fat
 	insmod chain
@@ -232,17 +314,6 @@ menuentry 'EL2 / KVM: load qebspil + slbounce (then pick $NAME EL2)' {
 	# the first word is the shell's own name (argv[0]); the shell runs el2boot.nsh,
 	# found through its search path (\\ and \\EFI\\BOOT\\ of every drive)
 	chainloader /EFI/el2/Shell.efi Shell.efi el2boot.nsh
-}
-menuentry '$NAME EL2 (KVM) $KVER (only after the entry above)' {
-	load_video
-	set gfxpayload=keep
-	insmod gzio
-	insmod part_gpt
-	${KFS_MOD:+insmod $KFS_MOD}
-	search --no-floppy --fs-uuid --set=root $KFS_UUID
-	linux $KPATH/$KERNEL $CMDLINE
-	initrd $KPATH/$INITRD
-	devicetree $KPATH/$DTB
 }
 EOF
 for d in $CFGDIRS; do cp "$CFG" "$d/custom.cfg"; chmod 0644 "$d/custom.cfg" 2>/dev/null || true; done
@@ -252,4 +323,5 @@ echo "== installed:"
 find "$ESP/EFI/el2" "$ESP/el2boot.nsh" "$ESP/tcblaunch.exe" "$BOOT/$DTB" -maxdepth 1 -type f -printf '   %p\n'
 [ -d "$ESP/firmware" ] && find "$ESP/firmware" -type f -printf '   %p\n'
 for d in $CFGDIRS; do echo "   $d/custom.cfg:"; grep menuentry "$d/custom.cfg" | sed 's/^/      /'; done
-echo "== done. Reboot, pick 'EL2 / KVM: load qebspil + slbounce', then '$NAME EL2 (KVM)'."
+if [ "$AUTOBOOT" = 1 ]; then echo "== done. Reboot: EL2 starts by itself; pick another entry within the countdown for a normal boot."
+else echo "== done. Reboot and pick '$NAME with EL2 / KVM'; the rest is automatic."; fi

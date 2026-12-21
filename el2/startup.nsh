@@ -23,5 +23,9 @@ if exist \EFI\el2\qebspilaa64.efi then
 endif
 echo "EL2: loading slbounce (uses \tcblaunch.exe)"
 load \EFI\el2\slbounce.efi
-echo "EL2: starting GRUB - pick the EL2 (KVM) entry"
+echo "EL2: starting GRUB"
+if exist \EFI\el2\grubaa64.efi then
+  \EFI\el2\grubaa64.efi
+endif
+echo "EL2: \EFI\el2\grubaa64.efi missing or returned; starting the normal GRUB"
 @GRUBEFI@
