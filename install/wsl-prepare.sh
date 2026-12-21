@@ -5,10 +5,13 @@
 #
 #   ./install/wsl-prepare.sh
 #
+# It also runs on Linux on the laptop (install/update.sh uses it that way, without
+# the firmware step).
+#
 # It:
 #   1. installs the build tools (apt, asks for your WSL password),
 #   2. copies the laptop's firmware out of the Windows driver store (read only),
-#   3. builds the kernel, modules and device trees,
+#   3. builds the kernel, modules and device trees (normal and EL2),
 #   4. puts everything in C:\book4e-linux\<kernel version>\ together with
 #      install-on-laptop.sh, which installs it from Linux later.
 #
@@ -23,6 +26,9 @@
 #   --firmware-only   only collect the firmware
 #   --skip-firmware   do not collect firmware (e.g. preparing on another PC)
 #   --skip-deps       do not install build tools
+#   --same-version    don't add the git commit to the kernel version (by default
+#                     each build gets its own version, e.g. 7.2.0-book4e16-g1a2b3c4d,
+#                     so an update never replaces the kernel you are running)
 #   -j N              parallel build jobs  (default: all CPUs)
 set -euo pipefail
 
@@ -30,7 +36,7 @@ OUT=/mnt/c/book4e-linux
 WIN=/mnt/c
 BUILD=$HOME/book4e-build
 JOBS=$(nproc)
-DO_FW=1 DO_KERNEL=1 DO_DEPS=1
+DO_FW=1 DO_KERNEL=1 DO_DEPS=1 SAME_VERSION=0
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -40,8 +46,9 @@ while [ $# -gt 0 ]; do
 	--firmware-only) DO_KERNEL=0; DO_DEPS=0 ;;
 	--skip-firmware) DO_FW=0 ;;
 	--skip-deps) DO_DEPS=0 ;;
+	--same-version) SAME_VERSION=1 ;;
 	-j) JOBS=$2; shift ;;
-	-h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+	-h|--help) sed -n '2,37p' "$0"; exit 0 ;;
 	*) echo "unknown option: $1 (see --help)"; exit 1 ;;
 	esac
 	shift
@@ -53,6 +60,7 @@ die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 DTS_DIR=$SRC/arch/arm64/boot/dts/qcom
 DTB16=x1e80100-samsung-galaxy-book4-edge-16
+DTB16_EL2=$DTB16-el2
 [ -f "$SRC/Makefile" ] && [ -f "$DTS_DIR/$DTB16.dts" ] ||
 	die "run this from a checkout of the linux-book4-edge repository"
 
@@ -66,7 +74,12 @@ grep -qi microsoft /proc/version 2>/dev/null ||
 # ---------------------------------------------------------------- 1. tools
 if [ "$DO_DEPS" = 1 ]; then
 	say "Installing build tools"
-	command -v apt-get >/dev/null || die "apt-get not found: install the kernel build tools yourself and rerun with --skip-deps"
+	if ! command -v apt-get >/dev/null; then
+		echo "   apt-get not found. Install the kernel build tools yourself, then rerun with --skip-deps:"
+		echo "   Fedora: sudo dnf install gcc make bc bison flex openssl-devel elfutils-libelf-devel dwarves cpio kmod rsync python3 xz zstd perl"
+		echo "   Arch:   sudo pacman -S --needed base-devel bc cpio kmod libelf pahole rsync python xz zstd"
+		exit 1
+	fi
 	pkgs="build-essential bc bison flex libssl-dev libelf-dev dwarves cpio kmod rsync python3 xz-utils zstd"
 	[ "$(uname -m)" = aarch64 ] || pkgs="$pkgs gcc-aarch64-linux-gnu"
 	sudo apt-get update
@@ -109,6 +122,12 @@ collect_firmware() {
 build_kernel() {
 	local make_args=(-C "$SRC" O="$BUILD/obj" ARCH=arm64 -j"$JOBS")
 	[ "$(uname -m)" = aarch64 ] || make_args+=(CROSS_COMPILE=aarch64-linux-gnu-)
+	if [ "$SAME_VERSION" = 0 ]; then
+		local id
+		id=$(git -C "$SRC" rev-parse --short=8 HEAD 2>/dev/null) && id=g$id || id=$(date +%Y%m%d%H%M)
+		git -C "$SRC" diff --quiet HEAD 2>/dev/null || id=$id-dirty
+		make_args+=(LOCALVERSION=-$id)
+	fi
 
 	say "Configuring the kernel"
 	mkdir -p "$BUILD/obj"
@@ -117,7 +136,7 @@ build_kernel() {
 
 	KVER=$(make -s "${make_args[@]}" kernelrelease)
 	say "Building kernel $KVER with $JOBS jobs (this takes a while)"
-	make "${make_args[@]}" Image modules "qcom/$DTB16.dtb"
+	make "${make_args[@]}" Image modules "qcom/$DTB16.dtb" "qcom/$DTB16_EL2.dtb"
 
 	say "Collecting modules"
 	rm -rf "$BUILD/modules-stage"
@@ -141,6 +160,7 @@ package() {
 		cp "$BUILD/obj/System.map" "$dest/boot/System.map-$KVER"
 		cp "$BUILD/obj/.config" "$dest/boot/config-$KVER"
 		cp "$BUILD/obj/arch/arm64/boot/dts/qcom/$DTB16.dtb" "$dest/boot/"
+		cp "$BUILD/obj/arch/arm64/boot/dts/qcom/$DTB16_EL2.dtb" "$dest/boot/"
 		tar -C "$BUILD/modules-stage/lib/modules" -czf "$dest/modules-$KVER.tar.gz" "$KVER"
 		mkdir -p "$dest/camera"
 		cp -r "$SRC/libcamera/." "$dest/camera/"
