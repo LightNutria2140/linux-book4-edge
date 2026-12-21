@@ -64,6 +64,21 @@ The KDE equivalent is System Settings → Users → Configure fingerprint authen
 
 Prints enrolled with the distribution's libfprint (without SDCP) won't survive a power-off. Enrol again after installing the SDCP library.
 
+## 4. Dual boot with Windows: share the fingerprints
+Windows and Linux use the same storage on the sensor, and each one deletes prints it doesn't know: enrolling on Linux removes the Windows prints, and starting Windows removes the Linux ones. To use the same finger in both:
+
+1. Enrol your fingers **only in Windows Hello** (Settings → Accounts → Sign-in options → Fingerprint recognition). If Windows says a finger is set up but doesn't recognise it any more, remove it there and set it up again.
+2. On Linux, after the SDCP library from step 2:
+
+       sudo bash fingerprint/import/install-fingerprint-import.sh install
+       sudo book4-fingerprint-import --auto      # now, instead of at the next start
+
+A start-up service then records the prints on the sensor for your Linux user, before the login screen. Nothing is written to the sensor. Fingers added in Windows later are picked up at the next Linux start. **Don't use `fprintd-enroll` any more**, as it would delete the Windows prints again.
+
+`sudo book4-fingerprint-import --list` shows what is on the sensor; `--auto` only works with one regular user (with more, use `sudo book4-fingerprint-import <user> <finger>`, one new print at a time). `install-fingerprint-import.sh remove` takes the tool and service away again.
+
+The import tool is unchanged from [n1c0la84/book4-edge-linux](https://github.com/n1c0la84/book4-edge-linux), which took it from Rafael Meneses' [SB4-Edge-Linux](https://github.com/rafaelmnz/SB4-Edge-Linux) (GPL-2.0-only). Tested on the 16" with Fedora 45: a print enrolled in Windows Hello worked for the login screen and sudo.
+
 ## Known issues
 - During enrolment, one scan step can be counted without a finger on the sensor (a "ghost read"). Enrolment still completes and verify works. Probably a stale "finger on sensor" event from the sensor's interrupt endpoint.
 - The libfprint test suite skips the `egismoc` driver test (it needs umockdev), and its metainfo validation fails. Neither affects the library.
@@ -72,3 +87,4 @@ Prints enrolled with the distribution's libfprint (without SDCP) won't survive a
 - n1c0la84/book4-edge-linux (14" model): sensor ID, `usb_2`, and the need for MR !547
 - libfprint MR !547: SDCP v2 and the egismoc SDCP implementation
 - lanlanndn/galaxybook4-fingerprint: the same approach on the x86 Book4 Pro
+- Rafael Meneses (SB4-Edge-Linux) and n1c0la84: the Windows Hello import tool
