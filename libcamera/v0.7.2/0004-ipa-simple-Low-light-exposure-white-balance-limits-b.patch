@@ -1,0 +1,506 @@
+From 34e90ee1f57fcebe6f3917ba2d34134e292c13f2 Mon Sep 17 00:00:00 2001
+From: Book4-Edge-port <book4e@localhost>
+Date: Mon, 21 Dec 2026 18:43:35 +0200
+Subject: [PATCH 4/5] ipa: simple: Low-light exposure, white balance limits,
+ black level per colour
+
+Three optional tuning file additions for the software ISP, all off by
+default:
+
+- Agc: minFps lets the exposure run past the frame time in the dark by
+  raising VBLANK (lower frame rate), and maxDigitalGain uses the sensor's
+  digital gain once the analogue gain is at its maximum. When the scene
+  gets brighter they are undone in reverse order. The simple pipeline now
+  passes VBLANK (applied first) and DIGITAL_GAIN on to the sensor when it
+  has them.
+- Awb: redGain and blueGain ([min, max]) keep grey world near the gains of
+  the usual light, so a scene that is mostly one colour can't tint it.
+- BlackLevel: blackLevelRGB ([r, g, b]) for sensors whose colour channels
+  settle at different levels.
+
+On the Galaxy Book4 Edge 16" (OV02C10) in a dim room the AGC had both
+exposure and analogue gain at their maximum and the picture stayed dark;
+the shadows were green with one black level.
+---
+ src/ipa/simple/algorithms/agc.cpp        | 121 ++++++++++++++++++++---
+ src/ipa/simple/algorithms/agc.h          |   6 ++
+ src/ipa/simple/algorithms/awb.cpp        |  34 +++++++
+ src/ipa/simple/algorithms/awb.h          |   6 ++
+ src/ipa/simple/algorithms/blc.cpp        |  22 ++++-
+ src/ipa/simple/algorithms/blc.h          |   3 +
+ src/ipa/simple/ipa_context.h             |  15 +++
+ src/ipa/simple/soft_simple.cpp           |  14 +++
+ src/libcamera/pipeline/simple/simple.cpp |  10 ++
+ 9 files changed, 215 insertions(+), 16 deletions(-)
+
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index a13a7552..377284e1 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -13,6 +13,8 @@
+ 
+ #include <libcamera/base/log.h>
+ 
++#include <linux/v4l2-controls.h>
++
+ #include "control_ids.h"
+ 
+ namespace libcamera {
+@@ -65,10 +67,70 @@ Agc::Agc()
+ {
+ }
+ 
++/*
++ * Optional tuning keys, both off by default:
++ *   minFps:          lowest frame rate the AGC may use in the dark (longer
++ *                    exposure); needs a sensor with a VBLANK control
++ *   maxDigitalGain:  sensor digital gain used after the analogue gain is at
++ *                    its maximum; needs a sensor with a DIGITAL_GAIN control
++ */
++int Agc::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++{
++	minFps_ = std::max(tuningData["minFps"].get<float>().value_or(0.0f), 0.0f);
++	maxDigitalGain_ = std::clamp(tuningData["maxDigitalGain"].get<float>().value_or(1.0f),
++				     1.0f, 16.0f);
++	return 0;
++}
++
++int Agc::configure(IPAContext &context, const IPAConfigInfo &configInfo)
++{
++	auto &agc = context.configuration.agc;
++	const ControlInfoMap &sensorControls = configInfo.sensorControls;
++
++	agc.vblankMin = agc.vblankMax = 0;
++	agc.exposureBase = 0;
++	auto vb = sensorControls.find(V4L2_CID_VBLANK);
++	if (vb != sensorControls.end()) {
++		int32_t def = vb->second.def().get<int32_t>();
++		agc.vblankMin = agc.vblankMax = def;
++		agc.exposureBase = agc.exposureMax - def;
++		if (minFps_ > 0.0f && agc.lineDuration > utils::Duration(0)) {
++			double lines = 1.0 / (minFps_ * agc.lineDuration.get<std::ratio<1>>());
++			int32_t height = agc.exposureBase + 8;
++			agc.vblankMax = std::clamp(static_cast<int32_t>(lines) - height,
++						   def, vb->second.max().get<int32_t>());
++		}
++	}
++
++	agc.dgainMax = 1.0;
++	agc.dgainUnit = 1;
++	auto dg = sensorControls.find(V4L2_CID_DIGITAL_GAIN);
++	if (dg != sensorControls.end() && dg->second.def().get<int32_t>() > 0) {
++		agc.dgainUnit = dg->second.def().get<int32_t>();
++		double max = static_cast<double>(dg->second.max().get<int32_t>()) / agc.dgainUnit;
++		agc.dgainMax = std::min<double>(maxDigitalGain_, max);
++	}
++
++	LOG(IPASoftExposure, Debug)
++		<< "vblank " << agc.vblankMin << "-" << agc.vblankMax
++		<< ", digital gain up to " << agc.dgainMax;
++	return 0;
++}
++
+ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV)
+ {
++	const auto &cfg = context.configuration.agc;
+ 	int32_t &exposure = frameContext.sensor.exposure;
+ 	double &again = frameContext.sensor.gain;
++	int32_t &vblank = frameContext.sensor.vblank;
++	double &dgain = frameContext.sensor.dgain;
++
++	/* Longer frames only if the pipeline passes VBLANK on. */
++	const bool useVblank = vblank > 0 && cfg.vblankMax > cfg.vblankMin;
++	const bool useDgain = cfg.dgainMax > 1.0;
++	auto exposureMax = [&]() {
++		return useVblank ? cfg.exposureBase + vblank : cfg.exposureMax;
++	};
+ 
+ 	double error = kExposureOptimal - exposureMSV;
+ 
+@@ -85,43 +147,62 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 	float factor = 1.0f + step;
+ 
+ 	if (factor > 1.0f) {
+-		/* Scene too dark: increase exposure first, then gain. */
+-		if (exposure < context.configuration.agc.exposureMax) {
++		/*
++		 * Scene too dark: exposure first, then longer frames, then
++		 * analogue gain, then digital gain.
++		 */
++		if (exposure < exposureMax()) {
+ 			int32_t next = static_cast<int32_t>(exposure * factor);
+ 			exposure = std::max(next, exposure + 1);
+-		} else {
++		} else if (useVblank && vblank < cfg.vblankMax) {
++			int32_t height = cfg.exposureBase + 8;
++			int32_t next = static_cast<int32_t>((height + vblank) * factor) - height;
++			vblank = std::min(std::max(next, vblank + 1), cfg.vblankMax);
++			exposure = exposureMax();
++		} else if (again < cfg.againMax) {
+ 			double next = again * factor;
+-			if (next - again < context.configuration.agc.againMinStep)
+-				again += context.configuration.agc.againMinStep;
++			if (next - again < cfg.againMinStep)
++				again += cfg.againMinStep;
+ 			else
+ 				again = next;
++		} else if (useDgain) {
++			dgain = std::min(dgain * factor, cfg.dgainMax);
+ 		}
+ 	} else {
+-		/* Scene too bright: decrease gain first, then exposure. */
+-		if (again > context.configuration.agc.again10) {
++		/* Scene too bright: undo in reverse order. */
++		if (useDgain && dgain > 1.0) {
++			dgain = std::max(dgain * factor, 1.0);
++		} else if (again > cfg.again10) {
+ 			double next = again * factor;
+-			if (again - next < context.configuration.agc.againMinStep)
+-				again -= context.configuration.agc.againMinStep;
++			if (again - next < cfg.againMinStep)
++				again -= cfg.againMinStep;
+ 			else
+ 				again = next;
++		} else if (useVblank && vblank > cfg.vblankMin) {
++			int32_t height = cfg.exposureBase + 8;
++			int32_t next = static_cast<int32_t>((height + vblank) * factor) - height;
++			vblank = std::max(std::min(next, vblank - 1), cfg.vblankMin);
++			exposure = std::min(exposure, exposureMax());
+ 		} else {
+ 			int32_t next = static_cast<int32_t>(exposure * factor);
+ 			exposure = std::min(next, exposure - 1);
+ 		}
+ 	}
+ 
+-	exposure = std::clamp(exposure, context.configuration.agc.exposureMin,
+-			      context.configuration.agc.exposureMax);
+-	again = std::clamp(again, context.configuration.agc.againMin,
+-			   context.configuration.agc.againMax);
++	exposure = std::clamp(exposure, cfg.exposureMin, exposureMax());
++	again = std::clamp(again, cfg.againMin, cfg.againMax);
++	dgain = std::clamp(dgain, 1.0, std::max(cfg.dgainMax, 1.0));
+ 
+ 	context.activeState.agc.exposure = exposure;
+ 	context.activeState.agc.again = again;
++	context.activeState.agc.vblank = vblank;
++	context.activeState.agc.dgain = dgain;
+ 
+ 	LOG(IPASoftExposure, Debug)
+ 		<< "exposureMSV " << exposureMSV
+ 		<< " error " << error << " factor " << factor
+-		<< " exp " << exposure << " again " << again;
++		<< " exp " << exposure << " again " << again
++		<< " vblank " << vblank << " dgain " << dgain;
+ }
+ 
+ void Agc::process(IPAContext &context,
+@@ -134,6 +215,13 @@ void Agc::process(IPAContext &context,
+ 		context.configuration.agc.lineDuration * frameContext.sensor.exposure;
+ 	metadata.set(controls::ExposureTime, exposureTime.get<std::micro>());
+ 	metadata.set(controls::AnalogueGain, frameContext.sensor.gain);
++	metadata.set(controls::DigitalGain, frameContext.sensor.dgain);
++	if (frameContext.sensor.vblank) {
++		const auto &cfg = context.configuration.agc;
++		utils::Duration frameTime = cfg.lineDuration *
++					(cfg.exposureBase + 8 + frameContext.sensor.vblank);
++		metadata.set(controls::FrameDuration, frameTime.get<std::micro>());
++	}
+ 
+ 	if (!context.activeState.agc.valid) {
+ 		/*
+@@ -142,6 +230,8 @@ void Agc::process(IPAContext &context,
+ 		 */
+ 		context.activeState.agc.exposure = frameContext.sensor.exposure;
+ 		context.activeState.agc.again = frameContext.sensor.gain;
++		context.activeState.agc.vblank = frameContext.sensor.vblank;
++		context.activeState.agc.dgain = frameContext.sensor.dgain;
+ 		context.activeState.agc.valid = true;
+ 	}
+ 
+@@ -152,6 +242,9 @@ void Agc::process(IPAContext &context,
+ 		 */
+ 		frameContext.sensor.exposure = context.activeState.agc.exposure;
+ 		frameContext.sensor.gain = context.activeState.agc.again;
++		if (frameContext.sensor.vblank)
++			frameContext.sensor.vblank = context.activeState.agc.vblank;
++		frameContext.sensor.dgain = context.activeState.agc.dgain;
+ 		return;
+ 	}
+ 
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 112d9f5a..a225737d 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -19,6 +19,9 @@ public:
+ 	Agc();
+ 	~Agc() = default;
+ 
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
++
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+@@ -26,6 +29,9 @@ public:
+ 
+ private:
+ 	void updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV);
++
++	float minFps_ = 0.0f;
++	float maxDigitalGain_ = 1.0f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index 05155c83..90b1a5b3 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "awb.h"
+ 
++#include <algorithm>
+ #include <numeric>
+ #include <stdint.h>
+ 
+@@ -23,6 +24,34 @@ LOG_DEFINE_CATEGORY(IPASoftAwb)
+ 
+ namespace ipa::soft::algorithms {
+ 
++/*
++ * Optional tuning keys, off by default:
++ *   redGain:  [min, max]   limits for the red gain
++ *   blueGain: [min, max]   limits for the blue gain
++ * Grey world assumes the whole picture averages to grey. A scene that is
++ * mostly one colour (red furniture, a blue wall) then pulls the gains far
++ * from the light's own, and white turns the opposite colour. Limits around
++ * the gains measured on something white under the usual lights stop that.
++ */
++static void readRange(const ValueNode &node, float &min, float &max)
++{
++	if (!node.isList() || node.size() != 2)
++		return;
++	auto lo = node[0].get<float>();
++	auto hi = node[1].get<float>();
++	if (lo && hi && *lo > 0.0f && *lo <= *hi) {
++		min = *lo;
++		max = *hi;
++	}
++}
++
++int Awb::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++{
++	readRange(tuningData["redGain"], redMin_, redMax_);
++	readRange(tuningData["blueGain"], blueMin_, blueMax_);
++	return 0;
++}
++
+ int Awb::configure(IPAContext &context,
+ 		   [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+@@ -84,6 +113,11 @@ void Awb::process(IPAContext &context,
+ 		sum.b() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.b(),
+ 	} };
+ 
++	LOG(IPASoftAwb, Debug)
++		<< "grey-world gain R/B: " << gains.r() << " " << gains.b();
++	gains.r() = std::clamp(gains.r(), redMin_, redMax_);
++	gains.b() = std::clamp(gains.b(), blueMin_, blueMax_);
++
+ 	RGB<double> rgbGains{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
+ 	context.activeState.awb.temperatureK = estimateCCT(rgbGains);
+ 	metadata.set(controls::ColourTemperature, context.activeState.awb.temperatureK);
+diff --git a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
+index ad993f39..d2b7aba9 100644
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -19,6 +19,7 @@ public:
+ 	Awb() = default;
+ 	~Awb() = default;
+ 
++	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+ 	void prepare(IPAContext &context,
+ 		     const uint32_t frame,
+@@ -29,6 +30,11 @@ public:
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+ 		     ControlList &metadata) override;
++
++private:
++	/* Optional limits from the tuning file (redGain/blueGain: [min, max]) */
++	float redMin_ = 0.0f, redMax_ = 4.0f;
++	float blueMin_ = 0.0f, blueMax_ = 4.0f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/blc.cpp b/src/ipa/simple/algorithms/blc.cpp
+index 677be56e..4d7c3c86 100644
+--- a/src/ipa/simple/algorithms/blc.cpp
++++ b/src/ipa/simple/algorithms/blc.cpp
+@@ -26,13 +26,30 @@ BlackLevel::BlackLevel()
+ int BlackLevel::init([[maybe_unused]] IPAContext &context,
+ 		     const ValueNode &tuningData)
+ {
++	/*
++	 * Optional: blackLevelRGB: [r, g, b] (16 bit scale like blackLevel),
++	 * for sensors whose colour channels settle at different levels.
++	 */
++	const ValueNode &rgb = tuningData["blackLevelRGB"];
++	if (rgb.isList() && rgb.size() == 3) {
++		auto r = rgb[0].get<float>();
++		auto g = rgb[1].get<float>();
++		auto b = rgb[2].get<float>();
++		if (r && g && b) {
++			rgbLevel_ = RGB<float>({ *r / 65535.0f, *g / 65535.0f, *b / 65535.0f });
++			/* The 8 bit level (statistics, AGC) follows green. */
++			definedLevel_ = static_cast<uint8_t>(*g / 256.0f);
++		}
++	}
++
+ 	auto blackLevel = tuningData["blackLevel"].get<int16_t>();
+ 	if (blackLevel.has_value()) {
+ 		/*
+ 		 * Convert 16 bit values from the tuning file to 8 bit black
+ 		 * level for the SoftISP.
+ 		 */
+-		definedLevel_ = blackLevel.value() >> 8;
++		if (!rgbLevel_)
++			definedLevel_ = blackLevel.value() >> 8;
+ 	}
+ 	return 0;
+ }
+@@ -53,7 +70,8 @@ void BlackLevel::prepare(IPAContext &context,
+ 			 DebayerParams *params)
+ {
+ 	/* Latch the blacklevel gain so GPUISP can apply. */
+-	params->blackLevel = RGB<float>(context.activeState.blc.level / 255.0f);
++	params->blackLevel = rgbLevel_ ? *rgbLevel_
++				       : RGB<float>(context.activeState.blc.level / 255.0f);
+ }
+ 
+ void BlackLevel::process(IPAContext &context,
+diff --git a/src/ipa/simple/algorithms/blc.h b/src/ipa/simple/algorithms/blc.h
+index 2933ff1f..43a919aa 100644
+--- a/src/ipa/simple/algorithms/blc.h
++++ b/src/ipa/simple/algorithms/blc.h
+@@ -10,6 +10,8 @@
+ #include <optional>
+ #include <stdint.h>
+ 
++#include "libcamera/internal/vector.h"
++
+ #include "algorithm.h"
+ 
+ namespace libcamera {
+@@ -35,6 +37,7 @@ public:
+ 
+ private:
+ 	std::optional<uint8_t> definedLevel_;
++	std::optional<RGB<float>> rgbLevel_;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+index 8ccfacb4..02e62e6f 100644
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -29,6 +29,16 @@ struct IPASessionConfiguration {
+ 		int32_t exposureMin, exposureMax;
+ 		double againMin, againMax, again10, againMinStep;
+ 		utils::Duration lineDuration;
++		/*
++		 * Longer frames in the dark: vblank between vblankMin (the
++		 * sensor default) and vblankMax (from the tuning file's minFps).
++		 * The longest exposure is exposureBase + vblank. Equal limits:
++		 * fixed frame rate.
++		 */
++		int32_t vblankMin, vblankMax, exposureBase;
++		/* Sensor digital gain after the analogue gain is used up. */
++		double dgainMax;
++		int32_t dgainUnit;
+ 	} agc;
+ 	struct {
+ 		std::optional<uint8_t> level;
+@@ -39,6 +49,8 @@ struct IPAActiveState {
+ 	struct {
+ 		int32_t exposure;
+ 		double again;
++		int32_t vblank;
++		double dgain;
+ 		bool valid;
+ 	} agc;
+ 
+@@ -69,6 +81,9 @@ struct IPAFrameContext : public FrameContext {
+ 	struct {
+ 		int32_t exposure;
+ 		double gain;
++		/* 0 if the sensor or pipeline doesn't handle VBLANK */
++		int32_t vblank;
++		double dgain;
+ 	} sensor;
+ 
+ 	RGB<float> gains;
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index 629e1a32..0ddbee37 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <chrono>
++#include <cmath>
+ #include <stdint.h>
+ #include <sys/mman.h>
+ 
+@@ -305,6 +306,13 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 		sensorControls.get(V4L2_CID_EXPOSURE).get<int32_t>();
+ 	int32_t again = sensorControls.get(V4L2_CID_ANALOGUE_GAIN).get<int32_t>();
+ 	frameContext.sensor.gain = camHelper_ ? camHelper_->gain(again) : again;
++	/* Only there if the pipeline handles them (see SimpleCameraData). */
++	frameContext.sensor.vblank = sensorControls.contains(V4L2_CID_VBLANK)
++		? sensorControls.get(V4L2_CID_VBLANK).get<int32_t>() : 0;
++	frameContext.sensor.dgain = sensorControls.contains(V4L2_CID_DIGITAL_GAIN)
++		? static_cast<double>(sensorControls.get(V4L2_CID_DIGITAL_GAIN).get<int32_t>()) /
++			  context_.configuration.agc.dgainUnit
++		: 1.0;
+ 
+ 	ControlList metadata(controls::controls);
+ 	for (const auto &algo : algorithms())
+@@ -324,6 +332,12 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 	ctrls.set(V4L2_CID_EXPOSURE, frameContext.sensor.exposure);
+ 	ctrls.set(V4L2_CID_ANALOGUE_GAIN,
+ 		  static_cast<int32_t>(camHelper_ ? camHelper_->gainCode(againNew) : againNew));
++	if (sensorControls.contains(V4L2_CID_VBLANK))
++		ctrls.set(V4L2_CID_VBLANK, frameContext.sensor.vblank);
++	if (sensorControls.contains(V4L2_CID_DIGITAL_GAIN))
++		ctrls.set(V4L2_CID_DIGITAL_GAIN,
++			  static_cast<int32_t>(std::lround(frameContext.sensor.dgain *
++							   context_.configuration.agc.dgainUnit)));
+ 
+ 	setSensorControls.emit(ctrls);
+ }
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index e26f438d..f34c2ff3 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -570,6 +570,16 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
+ 		{ V4L2_CID_ANALOGUE_GAIN, { delays.gainDelay, false } },
+ 		{ V4L2_CID_EXPOSURE, { delays.exposureDelay, false } },
+ 	};
++	/*
++	 * Optional: the soft IPA can use longer frames and the sensor's digital
++	 * gain in the dark (tuning file: minFps, maxDigitalGain). VBLANK goes
++	 * first in a frame, as it limits the exposure.
++	 */
++	const ControlInfoMap &sensorCtrls = sensor_->controls();
++	if (sensorCtrls.find(V4L2_CID_VBLANK) != sensorCtrls.end())
++		params[V4L2_CID_VBLANK] = { delays.vblankDelay, true };
++	if (sensorCtrls.find(V4L2_CID_DIGITAL_GAIN) != sensorCtrls.end())
++		params[V4L2_CID_DIGITAL_GAIN] = { delays.gainDelay, false };
+ 	delayedCtrls_ = std::make_unique<DelayedControls>(sensor_->device(), params);
+ 
+ 	LOG(SimplePipeline, Debug)
+-- 
+2.56.1
+

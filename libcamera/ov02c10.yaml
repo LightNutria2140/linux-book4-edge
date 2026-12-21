@@ -1,21 +1,42 @@
 # SPDX-License-Identifier: CC0-1.0
 #
 # libcamera soft-ISP tuning: OmniVision OV02C10, Samsung Galaxy Book4 Edge.
-# Based on ciscobugger/book4-edge-linux (NP750XQA). The colour matrix (Ccm) was
-# removed for the 16": it amplified blue noise ~1.7x in dim light.
+# Based on ciscobugger/book4-edge-linux (NP750XQA). Tuned on the 16" from
+# side-by-side photos in a dim room (2026-12-21).
 #
-# BlackLevel: the sensor's programmed BLC pedestal (0x4002/0x4003 = 0x40 at 10 bits).
-# gamma/contrast/saturation need the companion Adjust patch; upstream ignores them.
+# BlackLevel: green settles a little higher than red/blue at high gain; with one
+#      level for all three the shadows turned green (64) or blue (48).
+# Awb: grey world, kept near the gains measured on white paper under warm room
+#      light (red 1.06, blue 2.04), so a mostly red scene can't tint the picture.
+# Ccm: ciscobugger's matrix at half strength. The soft ISP applies saturation
+#      through this matrix: without a Ccm block saturation has no effect.
+# Adjust: gamma/contrast/saturation need the Adjust tuning patch. lensShading,
+#      highlightRolloff, shadowChroma and denoise work on the GPU path only.
+# Agc: in the dark, down to 15 fps first, then up to 2x sensor digital gain.
 %YAML 1.1
 ---
 version: 1
 algorithms:
   - BlackLevel:
-      blackLevel: 4096
+      blackLevelRGB: [ 3584, 3712, 3584 ]
   - Awb:
+      redGain: [ 1.00, 1.15 ]
+      blueGain: [ 1.90, 2.20 ]
+  - Ccm:
+      ccms:
+        - ct: 4500
+          ccm: [  1.1185, -0.1395,  0.021,
+                 -0.0535,  1.066,  -0.0275,
+                 -0.022,  -0.2765,  1.2635 ]
   - Adjust:
       gamma: 2.4
-      contrast: 1.08
-      saturation: 1.00
+      contrast: 1.25
+      saturation: 1.6
+      highlightRolloff: 0.15
+      shadowChroma: 0.04
+      lensShading: 0.3
+      denoise: 0.08
   - Agc:
+      minFps: 15
+      maxDigitalGain: 2
 ...

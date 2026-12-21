@@ -1,0 +1,2 @@
+# the libcamera patches are part of this folder (the top-level .gitignore ignores *.patch)
+!*.patch

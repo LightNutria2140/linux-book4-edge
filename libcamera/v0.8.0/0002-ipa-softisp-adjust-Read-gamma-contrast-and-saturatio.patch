@@ -1,0 +1,106 @@
+From c8a3b9182d16582e7f214e08de7fba26ce84b410 Mon Sep 17 00:00:00 2001
+From: Book4 Edge port <book4e@localhost>
+Date: Tue, 8 Dec 2026 18:26:59 +0200
+Subject: [PATCH 2/3] ipa: softisp: adjust: Read gamma, contrast and saturation
+ from tuning
+
+Adjust ignores its tuning data and hardcodes gamma, contrast and
+saturation, so a sensor's look can only be changed by applications setting
+the controls, which PipeWire never does. Read the defaults from the tuning
+file (contrast and saturation clamped to 0.0-2.0), keeping the old defaults
+when a value is absent.
+
+Originally written by ciscobugger (github.com/ciscobugger/book4-edge-linux)
+for v0.7.2 (src/ipa/simple); ported to v0.8.0 (src/ipa/softisp).
+---
+ src/ipa/softisp/algorithms/adjust.cpp | 26 +++++++++++++++++++-------
+ src/ipa/softisp/algorithms/adjust.h   | 11 +++++++++++
+ 2 files changed, 30 insertions(+), 7 deletions(-)
+
+diff --git a/src/ipa/softisp/algorithms/adjust.cpp b/src/ipa/softisp/algorithms/adjust.cpp
+index 56e2cf0..0635e1d 100644
+--- a/src/ipa/softisp/algorithms/adjust.cpp
++++ b/src/ipa/softisp/algorithms/adjust.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "adjust.h"
+ 
++#include <algorithm>
++
+ #include <libcamera/base/log.h>
+ #include <libcamera/base/utils.h>
+ 
+@@ -24,24 +26,34 @@ constexpr float kDefaultSaturation = 1.0f;
+ 
+ LOG_DEFINE_CATEGORY(IPASoftIspAdjust)
+ 
+-int Adjust::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
++int Adjust::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	gamma_ = tuningData["gamma"].get<float>().value_or(kDefaultGamma);
++
++	auto contrast = tuningData["contrast"].get<float>();
++	if (contrast)
++		contrast_ = std::clamp(*contrast, 0.0f, 2.0f);
++
++	auto saturation = tuningData["saturation"].get<float>();
++	if (saturation)
++		saturation_ = std::clamp(*saturation, 0.0f, 2.0f);
++
+ 	context.ctrlMap[&controls::Gamma] =
+-		ControlInfo(0.1f, 10.0f, kDefaultGamma);
++		ControlInfo(0.1f, 10.0f, gamma_);
+ 	context.ctrlMap[&controls::Contrast] =
+-		ControlInfo(0.0f, 2.0f, kDefaultContrast);
++		ControlInfo(0.0f, 2.0f, contrast_.value_or(kDefaultContrast));
+ 	if (context.ccmEnabled)
+ 		context.ctrlMap[&controls::Saturation] =
+-			ControlInfo(0.0f, 2.0f, kDefaultSaturation);
++			ControlInfo(0.0f, 2.0f, saturation_.value_or(kDefaultSaturation));
+ 	return 0;
+ }
+ 
+ int Adjust::configure(IPAContext &context,
+ 		      [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+-	context.activeState.knobs.gamma = kDefaultGamma;
+-	context.activeState.knobs.contrast = std::optional<float>();
+-	context.activeState.knobs.saturation = std::optional<float>();
++	context.activeState.knobs.gamma = gamma_;
++	context.activeState.knobs.contrast = contrast_;
++	context.activeState.knobs.saturation = saturation_;
+ 
+ 	return 0;
+ }
+diff --git a/src/ipa/softisp/algorithms/adjust.h b/src/ipa/softisp/algorithms/adjust.h
+index 1acf7cd..e1e1f9d 100644
+--- a/src/ipa/softisp/algorithms/adjust.h
++++ b/src/ipa/softisp/algorithms/adjust.h
+@@ -7,6 +7,8 @@
+ 
+ #pragma once
+ 
++#include <optional>
++
+ #include "libcamera/internal/matrix.h"
+ 
+ #include <libipa/interpolator.h>
+@@ -43,6 +45,15 @@ public:
+ 
+ private:
+ 	void applySaturation(Matrix<float, 3, 3> &ccm, float saturation);
++
++	/*
++	 * Defaults taken from the tuning file, so that a sensor's look can be
++	 * set there instead of by every application (PipeWire never sets
++	 * these controls).
++	 */
++	float gamma_ = kDefaultGamma;
++	std::optional<float> contrast_;
++	std::optional<float> saturation_;
+ };
+ 
+ } /* namespace ipa::softisp::algorithms */
+-- 
+2.56.1
+

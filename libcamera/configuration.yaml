@@ -1,7 +1,8 @@
-# Force libcamera's software ISP onto the CPU debayer: on this platform the GPU/EGL
-# path never delivers frame statistics to the IPA, so auto-exposure never runs and
-# anything darker than daylight comes out black.
+# Software ISP on the GPU. With libcamera 0.7.2 and the patches in v0.7.2/ (0001-0005)
+# the GPU path gets statistics (auto-exposure works) and adds noise reduction, lens
+# shading, highlight and shadow handling. Use "cpu" for an unpatched libcamera, or one
+# built without EGL: its GPU path gave a black picture here (no statistics).
 version: 1
 configuration:
   software_isp:
-    mode: cpu
+    mode: gpu

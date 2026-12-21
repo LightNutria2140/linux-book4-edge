@@ -1,0 +1,491 @@
+From e989ab7a52268cf0db5d2e3da6d1927925dc2c97 Mon Sep 17 00:00:00 2001
+From: Book4-Edge-port <book4e@localhost>
+Date: Mon, 21 Dec 2026 18:43:35 +0200
+Subject: [PATCH 5/5] softisp: GPU noise reduction, lens shading, highlight and
+ shadow handling
+
+Optional Adjust tuning keys for the GPU (EGL) debayer, all off by default:
+
+- denoise: a second pass (denoise.frag), an edge-preserving 5x5 filter
+  on the debayered picture. The debayer shader then renders into an
+  intermediate texture. About 1.5 ms more per frame on an Adreno X1-85.
+- lensShading: more gain towards the corners.
+- highlightRolloff: colours near clipping fade to white instead of
+  shifting hue (cyan highlights).
+- shadowChroma: colour fades out in deep shadows, where it is mostly noise.
+
+The OV02C10 tuning file for the Galaxy Book4 Edge uses them, plus the
+low-light, white balance and black level keys from the previous patch:
+picked on the 16" from side-by-side photos in a dim room.
+---
+ .../internal/software_isp/debayer_params.h    |   5 +
+ src/ipa/simple/algorithms/adjust.cpp          |  19 +++
+ src/ipa/simple/algorithms/adjust.h            |   5 +
+ src/ipa/simple/data/ov02c10.yaml              |  30 +++--
+ src/libcamera/shaders/bayer_1x_packed.frag    |  19 +++
+ src/libcamera/shaders/bayer_unpacked.frag     |  19 +++
+ src/libcamera/shaders/denoise.frag            |  38 ++++++
+ src/libcamera/shaders/meson.build             |   1 +
+ src/libcamera/software_isp/debayer_egl.cpp    | 109 +++++++++++++++++-
+ src/libcamera/software_isp/debayer_egl.h      |  18 +++
+ 10 files changed, 253 insertions(+), 10 deletions(-)
+ create mode 100644 src/libcamera/shaders/denoise.frag
+
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 6772b43b..4c1fe6ea 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -25,6 +25,11 @@ struct DebayerParams {
+ 	float gamma = 1.0;
+ 	float contrastExp = 1.0;
+ 	RGB<float> gains = RGB<float>({ 1.0, 1.0, 1.0 });
++	/* GPU debayer only; 0 = off (see the Adjust tuning keys) */
++	float lensShading = 0.0;
++	float highlightRolloff = 0.0;
++	float shadowChroma = 0.0;
++	float denoise = 0.0;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/adjust.cpp b/src/ipa/simple/algorithms/adjust.cpp
+index 6297f081..a9089614 100644
+--- a/src/ipa/simple/algorithms/adjust.cpp
++++ b/src/ipa/simple/algorithms/adjust.cpp
+@@ -38,6 +38,21 @@ int Adjust::init(IPAContext &context, const ValueNode &tuningData)
+ 	if (saturation)
+ 		saturation_ = std::clamp(*saturation, 0.0f, 2.0f);
+ 
++	/*
++	 * GPU debayer only, 0 = off:
++	 *   lensShading:      extra gain in the corners (0.3 = 30 %)
++	 *   highlightRolloff: top part of the range (0.15 = 15 %) where
++	 *                     colours fade to white instead of shifting hue
++	 *   shadowChroma:     linear luminance below which colour fades
++	 *                     out (0.05), hiding colour noise in shadows
++	 *   denoise:          edge-preserving noise reduction: colour
++	 *                     difference treated as noise (0.06)
++	 */
++	lensShading_ = std::clamp(tuningData["lensShading"].get<float>().value_or(0.0f), 0.0f, 2.0f);
++	highlightRolloff_ = std::clamp(tuningData["highlightRolloff"].get<float>().value_or(0.0f), 0.0f, 0.5f);
++	shadowChroma_ = std::clamp(tuningData["shadowChroma"].get<float>().value_or(0.0f), 0.0f, 0.5f);
++	denoise_ = std::clamp(tuningData["denoise"].get<float>().value_or(0.0f), 0.0f, 0.5f);
++
+ 	context.ctrlMap[&controls::Gamma] =
+ 		ControlInfo(0.1f, 10.0f, gamma_);
+ 	context.ctrlMap[&controls::Contrast] =
+@@ -121,6 +136,10 @@ void Adjust::prepare(IPAContext &context,
+ 	params->gamma = 1.0 / context.activeState.knobs.gamma;
+ 	const float contrast = context.activeState.knobs.contrast.value_or(kDefaultContrast);
+ 	params->contrastExp = tan(std::clamp(contrast * M_PI_4, 0.0, M_PI_2 - 0.00001));
++	params->lensShading = lensShading_;
++	params->highlightRolloff = highlightRolloff_;
++	params->shadowChroma = shadowChroma_;
++	params->denoise = denoise_;
+ }
+ 
+ void Adjust::process([[maybe_unused]] IPAContext &context,
+diff --git a/src/ipa/simple/algorithms/adjust.h b/src/ipa/simple/algorithms/adjust.h
+index cf7764a5..beb35191 100644
+--- a/src/ipa/simple/algorithms/adjust.h
++++ b/src/ipa/simple/algorithms/adjust.h
+@@ -55,6 +55,11 @@ private:
+ 	float gamma_ = kDefaultGamma;
+ 	std::optional<float> contrast_;
+ 	std::optional<float> saturation_;
++	/* GPU debayer only, 0 = off */
++	float lensShading_ = 0.0f;
++	float highlightRolloff_ = 0.0f;
++	float shadowChroma_ = 0.0f;
++	float denoise_ = 0.0f;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/data/ov02c10.yaml b/src/ipa/simple/data/ov02c10.yaml
+index 6f343646..40e8426c 100644
+--- a/src/ipa/simple/data/ov02c10.yaml
++++ b/src/ipa/simple/data/ov02c10.yaml
+@@ -1,21 +1,27 @@
+ # SPDX-License-Identifier: CC0-1.0
+ #
+ # libcamera soft-ISP tuning: OmniVision OV02C10, Samsung Galaxy Book4 Edge.
+-# Based on ciscobugger/book4-edge-linux (NP750XQA).
++# Based on ciscobugger/book4-edge-linux (NP750XQA). Tuned on the 16" from
++# side-by-side photos in a dim room (2026-12-21).
+ #
+-# BlackLevel: the sensor's programmed BLC pedestal (0x4002/0x4003 = 0x40 at 10 bits).
+-# Ccm: ciscobugger's matrix at half strength. The full one amplified blue noise ~1.7x
+-#      in dim light on the 16". The soft ISP applies saturation through this matrix:
+-#      without a Ccm block the saturation below has no effect.
+-# gamma/contrast/saturation need the companion Adjust patch; upstream ignores them.
+-# Picked on the 16" from a side-by-side test (2026-12-21).
++# BlackLevel: green settles a little higher than red/blue at high gain; with one
++#      level for all three the shadows turned green (64) or blue (48).
++# Awb: grey world, kept near the gains measured on white paper under warm room
++#      light (red 1.06, blue 2.04), so a mostly red scene can't tint the picture.
++# Ccm: ciscobugger's matrix at half strength. The soft ISP applies saturation
++#      through this matrix: without a Ccm block saturation has no effect.
++# Adjust: gamma/contrast/saturation need the Adjust tuning patch. lensShading,
++#      highlightRolloff, shadowChroma and denoise work on the GPU path only.
++# Agc: in the dark, down to 15 fps first, then up to 2x sensor digital gain.
+ %YAML 1.1
+ ---
+ version: 1
+ algorithms:
+   - BlackLevel:
+-      blackLevel: 4096
++      blackLevelRGB: [ 3584, 3712, 3584 ]
+   - Awb:
++      redGain: [ 1.00, 1.15 ]
++      blueGain: [ 1.90, 2.20 ]
+   - Ccm:
+       ccms:
+         - ct: 4500
+@@ -25,6 +31,12 @@ algorithms:
+   - Adjust:
+       gamma: 2.4
+       contrast: 1.25
+-      saturation: 1.8
++      saturation: 1.6
++      highlightRolloff: 0.15
++      shadowChroma: 0.04
++      lensShading: 0.3
++      denoise: 0.08
+   - Agc:
++      minFps: 15
++      maxDigitalGain: 2
+ ...
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index 0b641a5f..f1c8dd74 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -70,6 +70,9 @@ uniform mat3 ccm;
+ uniform vec3 blacklevel;
+ uniform float gamma;
+ uniform float contrastExp;
++uniform float lensShading;	/* extra gain in the corners, 0 = off */
++uniform float highlightRolloff;	/* width of the highlight roll-off, 0 = off */
++uniform float shadowChroma;	/* luminance below which colour fades out, 0 = off */
+ 
+ float apply_contrast(float value)
+ {
+@@ -232,12 +235,28 @@ void main(void)
+ 	 */
+ 	rgb = (rgb - blacklevel) / (1.0 - blacklevel);
+ 
++	/* Lens shading: more gain towards the corners (r2: 0 centre, 1 corners) */
++	vec2 lscPos = textureOut * 2.0 - 1.0;
++	rgb *= 1.0 + lensShading * 0.5 * dot(lscPos, lscPos);
++
+ 	/* Apply AWB gains, and saturate each channel at sensor range */
+ 	rgb = clamp(rgb * awb, vec3(0.0), vec3(1.0));
+ 
++	/* Pixels close to clipping lose colour instead of turning cyan */
++	if (highlightRolloff > 0.0) {
++	    float m = max(rgb.r, max(rgb.g, rgb.b));
++	    rgb = mix(rgb, vec3(m), smoothstep(1.0 - highlightRolloff, 1.0, m));
++	}
++
+ 	/* Colour Correction Matrix */
+ 	rgb = ccm * rgb;
+ 
++	/* Deep shadows lose colour: their colour is mostly noise */
++	if (shadowChroma > 0.0) {
++	    float lum = dot(rgb, vec3(0.299, 0.587, 0.114));
++	    rgb = mix(vec3(lum), rgb, smoothstep(0.0, shadowChroma, lum));
++	}
++
+ 	/*
+ 	 * Contrast
+ 	 * contrastExp 0..2 contrast to 0..infinity; avoid actual infinity at tan(pi/2)
+diff --git a/src/libcamera/shaders/bayer_unpacked.frag b/src/libcamera/shaders/bayer_unpacked.frag
+index 10c5e941..5eacb291 100644
+--- a/src/libcamera/shaders/bayer_unpacked.frag
++++ b/src/libcamera/shaders/bayer_unpacked.frag
+@@ -29,6 +29,9 @@ uniform mat3            ccm;
+ uniform vec3            blacklevel;
+ uniform float           gamma;
+ uniform float           contrastExp;
++uniform float lensShading;	/* extra gain in the corners, 0 = off */
++uniform float highlightRolloff;	/* width of the highlight roll-off, 0 = off */
++uniform float shadowChroma;	/* luminance below which colour fades out, 0 = off */
+ 
+ float apply_contrast(float value)
+ {
+@@ -135,12 +138,28 @@ void main(void) {
+      */
+     rgb = (rgb - blacklevel) / (1.0 - blacklevel);
+ 
++    /* Lens shading: more gain towards the corners (r2: 0 centre, 1 corners) */
++    vec2 lscPos = center.xy * 2.0 - 1.0;
++    rgb *= 1.0 + lensShading * 0.5 * dot(lscPos, lscPos);
++
+     /* Apply AWB gains, and saturate each channel at sensor range */
+     rgb = clamp(rgb * awb, vec3(0.0), vec3(1.0));
+ 
++    /* Pixels close to clipping lose colour instead of turning cyan */
++    if (highlightRolloff > 0.0) {
++        float m = max(rgb.r, max(rgb.g, rgb.b));
++        rgb = mix(rgb, vec3(m), smoothstep(1.0 - highlightRolloff, 1.0, m));
++    }
++
+     /* Colour Correction Matrix */
+     rgb = ccm * rgb;
+ 
++    /* Deep shadows lose colour: their colour is mostly noise */
++    if (shadowChroma > 0.0) {
++        float lum = dot(rgb, vec3(0.299, 0.587, 0.114));
++        rgb = mix(vec3(lum), rgb, smoothstep(0.0, shadowChroma, lum));
++    }
++
+     /*
+      * Contrast
+      */
+diff --git a/src/libcamera/shaders/denoise.frag b/src/libcamera/shaders/denoise.frag
+new file mode 100644
+index 00000000..70fee269
+--- /dev/null
++++ b/src/libcamera/shaders/denoise.frag
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * denoise.frag - Edge-preserving (bilateral) noise reduction, 5x5
++ *
++ * Second pass after debayering. Each output pixel is a weighted average of
++ * its 5x5 neighbourhood: neighbours that differ a lot in colour (edges,
++ * detail) get little weight, similar ones (flat areas with grain) a lot.
++ */
++#ifdef GL_ES
++precision highp float;
++#endif
++
++varying vec2 textureOut;
++
++uniform sampler2D tex_rgb;
++uniform vec2 pixel_step;	/* 1 / texture size */
++uniform float sigma;		/* colour difference treated as noise, 0..1 */
++
++void main(void)
++{
++	vec3 centre = texture2D(tex_rgb, textureOut).rgb;
++	vec3 sum = vec3(0.0);
++	float wsum = 0.0;
++	float k = 1.0 / (2.0 * sigma * sigma);
++
++	for (int dy = -2; dy <= 2; dy++) {
++		for (int dx = -2; dx <= 2; dx++) {
++			vec2 off = vec2(float(dx), float(dy));
++			vec3 s = texture2D(tex_rgb, textureOut + off * pixel_step).rgb;
++			vec3 d = s - centre;
++			float w = exp(-dot(d, d) * k - dot(off, off) / 8.0);
++			sum += s * w;
++			wsum += w;
++		}
++	}
++
++	gl_FragColor = vec4(sum / wsum, 1.0);
++}
+diff --git a/src/libcamera/shaders/meson.build b/src/libcamera/shaders/meson.build
+index c409ff9b..b279ff9f 100644
+--- a/src/libcamera/shaders/meson.build
++++ b/src/libcamera/shaders/meson.build
+@@ -6,6 +6,7 @@ shader_files = files([
+     'bayer_1x_packed.frag',
+     'bayer_unpacked.frag',
+     'bayer_unpacked.vert',
++    'denoise.frag',
+     'identity.vert',
+ ])
+ 
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 02651fe8..2f987eab 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -121,6 +121,9 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 	blackLevelUniformDataIn_ = glGetUniformLocation(programId_, "blacklevel");
+ 	gammaUniformDataIn_ = glGetUniformLocation(programId_, "gamma");
+ 	contrastExpUniformDataIn_ = glGetUniformLocation(programId_, "contrastExp");
++	lensShadingUniformDataIn_ = glGetUniformLocation(programId_, "lensShading");
++	highlightRolloffUniformDataIn_ = glGetUniformLocation(programId_, "highlightRolloff");
++	shadowChromaUniformDataIn_ = glGetUniformLocation(programId_, "shadowChroma");
+ 
+ 	textureUniformStep_ = glGetUniformLocation(programId_, "tex_step");
+ 	textureUniformSize_ = glGetUniformLocation(programId_, "tex_size");
+@@ -284,6 +287,50 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 	return getShaderVariableLocations();
+ }
+ 
++/*
++ * Second pass: edge-preserving noise reduction on the debayered picture.
++ * The debayer shader then renders into intermediate_, and denoise.frag from
++ * there into the output buffer. Used when the tuning file sets "denoise".
++ */
++int DebayerEGL::initDenoise()
++{
++	std::vector<std::string> shaderEnv;
++	GLuint vertexShaderId, fragmentShaderId;
++
++	egl_.pushEnv(shaderEnv, "#version 100");
++
++	if (egl_.compileVertexShader(vertexShaderId, identity_vert, shaderEnv))
++		return -ENODEV;
++	utils::scope_exit vGuard([&] { glDeleteShader(vertexShaderId); });
++
++	if (egl_.compileFragmentShader(fragmentShaderId, denoise_frag, shaderEnv))
++		return -ENODEV;
++	utils::scope_exit fGuard([&] { glDeleteShader(fragmentShaderId); });
++
++	if (egl_.linkProgram(denoiseProgram_, vertexShaderId, fragmentShaderId))
++		return -ENODEV;
++
++	denoiseAttrVertex_ = glGetAttribLocation(denoiseProgram_, "vertexIn");
++	denoiseAttrTexture_ = glGetAttribLocation(denoiseProgram_, "textureIn");
++	denoiseUniformTex_ = glGetUniformLocation(denoiseProgram_, "tex_rgb");
++	denoiseUniformStep_ = glGetUniformLocation(denoiseProgram_, "pixel_step");
++	denoiseUniformSigma_ = glGetUniformLocation(denoiseProgram_, "sigma");
++	denoiseUniformProj_ = glGetUniformLocation(denoiseProgram_, "proj_matrix");
++	denoiseUniformStride_ = glGetUniformLocation(denoiseProgram_, "stride_factor");
++	if (denoiseAttrVertex_ < 0 || denoiseAttrTexture_ < 0)
++		return -ENODEV;
++
++	intermediate_ = std::make_unique<eGLImage>(GL_RGBA, outputSize_.width,
++						   outputSize_.height,
++						   outputSize_.width * 4,
++						   GL_TEXTURE2, 2);
++	egl_.createOutputTexture2D(*intermediate_);
++	if (glGetError() != GL_NO_ERROR)
++		return -ENODEV;
++
++	return 0;
++}
++
+ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 			  const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
+ 			  [[maybe_unused]] bool ccmEnabled)
+@@ -502,6 +549,9 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	 * Contrast
+ 	 */
+ 	glUniform1f(contrastExpUniformDataIn_, params.contrastExp);
++	glUniform1f(lensShadingUniformDataIn_, params.lensShading);
++	glUniform1f(highlightRolloffUniformDataIn_, params.highlightRolloff);
++	glUniform1f(shadowChromaUniformDataIn_, params.shadowChroma);
+ 	LOG(Debayer, Debug) << " contrastExpUniformDataIn_ " << contrastExpUniformDataIn_ << " data " << params.contrastExp;
+ 
+ 	return;
+@@ -604,13 +654,52 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 	if (!eglImageOut)
+ 		return -ENOMEM;
+ 
+-	egl_.attachTextureToFBO(*eglImageOut);
++	const bool denoise = denoiseAvailable_ && params.denoise > 0.0f;
++
++	/* Pass 1: debayer and colour, into the output or the intermediate image */
++	egl_.useProgram(programId_);
++	egl_.attachTextureToFBO(denoise ? *intermediate_ : *eglImageOut);
+ 	setShaderVariableValues(*eglImageIn, params);
+ 
+ 	glViewport(0, 0, width_, height_);
+ 	glClear(GL_COLOR_BUFFER_BIT);
+ 	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
+ 
++	/* Pass 2: noise reduction, intermediate image -> output */
++	if (denoise) {
++		static const GLfloat vcoords[4][2] = {
++			{ -1.0f, -1.0f }, { -1.0f, +1.0f }, { +1.0f, +1.0f }, { +1.0f, -1.0f },
++		};
++		static const GLfloat tcoords[4][2] = {
++			{ 0.0f, 0.0f }, { 0.0f, 1.0f }, { 1.0f, 1.0f }, { 1.0f, 0.0f },
++		};
++		static const GLfloat identity[16] = {
++			1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
++		};
++		GLfloat step[2] = { 1.0f / outputSize_.width, 1.0f / outputSize_.height };
++
++		egl_.useProgram(denoiseProgram_);
++		egl_.attachTextureToFBO(*eglImageOut);
++
++		glEnableVertexAttribArray(denoiseAttrVertex_);
++		glVertexAttribPointer(denoiseAttrVertex_, 2, GL_FLOAT, GL_TRUE,
++				      2 * sizeof(GLfloat), vcoords);
++		glEnableVertexAttribArray(denoiseAttrTexture_);
++		glVertexAttribPointer(denoiseAttrTexture_, 2, GL_FLOAT, GL_TRUE,
++				      2 * sizeof(GLfloat), tcoords);
++
++		glActiveTexture(intermediate_->texture_unit_);
++		glBindTexture(GL_TEXTURE_2D, intermediate_->texture_);
++		glUniform1i(denoiseUniformTex_, intermediate_->texture_unit_uniform_id_);
++		glUniform2fv(denoiseUniformStep_, 1, step);
++		glUniform1f(denoiseUniformSigma_, params.denoise);
++		glUniformMatrix4fv(denoiseUniformProj_, 1, GL_FALSE, identity);
++		glUniform1f(denoiseUniformStride_, 1.0f);
++
++		glViewport(0, 0, outputSize_.width, outputSize_.height);
++		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
++	}
++
+ 	GLenum err = glGetError();
+ 	if (err != GL_NO_ERROR) {
+ 		LOG(eGL, Error) << "Drawing scene fail " << err;
+@@ -688,6 +777,17 @@ int DebayerEGL::start()
+ 	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
+ 		return -EINVAL;
+ 
++	denoiseAvailable_ = initDenoise() == 0;
++	if (!denoiseAvailable_) {
++		LOG(Debayer, Warning) << "Noise reduction pass not available";
++		intermediate_.reset();
++		if (denoiseProgram_) {
++			glDeleteProgram(denoiseProgram_);
++			denoiseProgram_ = 0;
++		}
++	}
++	egl_.useProgram(programId_);
++
+ 	return 0;
+ }
+ 
+@@ -698,6 +798,13 @@ void DebayerEGL::stop()
+ 
+ 	if (programId_)
+ 		glDeleteProgram(programId_);
++
++	intermediate_.reset();
++	if (denoiseProgram_) {
++		glDeleteProgram(denoiseProgram_);
++		denoiseProgram_ = 0;
++	}
++	denoiseAvailable_ = false;
+ }
+ 
+ SizeRange DebayerEGL::sizes(PixelFormat inputFormat, const Size &inputSize)
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index d6223f3a..e87ccb1f 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -111,6 +111,24 @@ private:
+ 	/* Contrast */
+ 	GLint contrastExpUniformDataIn_;
+ 
++	/* Second pass: noise reduction (denoise.frag), off if it can't be set up */
++	int initDenoise();
++	bool denoiseAvailable_ = false;
++	GLuint denoiseProgram_ = 0;
++	GLint denoiseAttrVertex_ = -1;
++	GLint denoiseAttrTexture_ = -1;
++	GLint denoiseUniformTex_ = -1;
++	GLint denoiseUniformStep_ = -1;
++	GLint denoiseUniformSigma_ = -1;
++	GLint denoiseUniformProj_ = -1;
++	GLint denoiseUniformStride_ = -1;
++	std::unique_ptr<eGLImage> intermediate_;
++
++	/* Lens shading, highlight roll-off, shadow colour noise */
++	GLint lensShadingUniformDataIn_;
++	GLint highlightRolloffUniformDataIn_;
++	GLint shadowChromaUniformDataIn_;
++
+ 	Size nativeOutputSize_;
+ 	Rectangle window_;
+ 	std::unique_ptr<SwStatsCpu> stats_;
+-- 
+2.56.1
+

@@ -1,0 +1,46 @@
+From a8a4ba16af042d709b66f0c23e94640664939214 Mon Sep 17 00:00:00 2001
+From: Book4 Edge port <book4e@localhost>
+Date: Tue, 8 Dec 2026 18:26:59 +0200
+Subject: [PATCH 1/3] ipa: libipa: Add CameraSensorHelper for OmniVision
+ OV02C10
+
+The OV02C10 is the front sensor on the Samsung Galaxy Book4 Edge laptops.
+libcamera has no helper for it, so the soft ISP cannot map the sensor's
+analogue gain code to a real multiplier and AGC never raises the gain.
+
+Analogue gain is the usual OmniVision 4-bit fractional format (0x10 = 1.0x,
+0xf8 = 15.5x in drivers/media/i2c/ov02c10.c), so the divisor is 16. The black
+level is 0x40 at 10 bits (0x4002/0x4003).
+
+Originally written by ciscobugger (github.com/ciscobugger/book4-edge-linux)
+for v0.7.2; rebased onto v0.8.0.
+---
+ src/ipa/libipa/camera_sensor_helper.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 359040e..be153aa 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -713,6 +713,18 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov01a10", CameraSensorHelperOv01a10)
+ 
++class CameraSensorHelperOv02c10 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperOv02c10()
++	{
++		/* From Linux kernel driver: 0x4002/0x4003 = 0x40 at 10bits. */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 16 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("ov02c10", CameraSensorHelperOv02c10)
++
+ class CameraSensorHelperOv08d10 : public CameraSensorHelper
+ {
+ public:
+-- 
+2.56.1
+

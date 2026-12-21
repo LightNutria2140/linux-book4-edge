@@ -1,0 +1,68 @@
+From 133d06f40e328757a98ac4f9ff835aaf74b682f1 Mon Sep 17 00:00:00 2001
+From: Book4 Edge port <book4e@localhost>
+Date: Tue, 8 Dec 2026 18:26:59 +0200
+Subject: [PATCH 3/3] ipa: softisp: Add OV02C10 tuning file for the Galaxy
+ Book4 Edge
+
+Black level 0x40 at 10 bits, grey-world AWB, ciscobugger's colour matrix
+at half strength (the full one amplified blue noise ~1.7x in dim light on
+the 16"; without a matrix the soft ISP ignores saturation), gamma 2.4 /
+contrast 1.25 / saturation 1.8 (needs the Adjust tuning patch). Based on
+ciscobugger's NP750XQA tuning.
+---
+ src/ipa/softisp/data/meson.build  |  1 +
+ src/ipa/softisp/data/ov02c10.yaml | 30 ++++++++++++++++++++
+ 2 files changed, 31 insertions(+)
+ create mode 100644 src/ipa/softisp/data/ov02c10.yaml
+
+diff --git a/src/ipa/softisp/data/meson.build b/src/ipa/softisp/data/meson.build
+index fd9aa0f..1bf89e6 100644
+--- a/src/ipa/softisp/data/meson.build
++++ b/src/ipa/softisp/data/meson.build
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+ conf_files = files([
++    'ov02c10.yaml',
+     'uncalibrated.yaml',
+ ])
+ 
+diff --git a/src/ipa/softisp/data/ov02c10.yaml b/src/ipa/softisp/data/ov02c10.yaml
+new file mode 100644
+index 0000000..6f34364
+--- /dev/null
++++ b/src/ipa/softisp/data/ov02c10.yaml
+@@ -0,0 +1,30 @@
++# SPDX-License-Identifier: CC0-1.0
++#
++# libcamera soft-ISP tuning: OmniVision OV02C10, Samsung Galaxy Book4 Edge.
++# Based on ciscobugger/book4-edge-linux (NP750XQA).
++#
++# BlackLevel: the sensor's programmed BLC pedestal (0x4002/0x4003 = 0x40 at 10 bits).
++# Ccm: ciscobugger's matrix at half strength. The full one amplified blue noise ~1.7x
++#      in dim light on the 16". The soft ISP applies saturation through this matrix:
++#      without a Ccm block the saturation below has no effect.
++# gamma/contrast/saturation need the companion Adjust patch; upstream ignores them.
++# Picked on the 16" from a side-by-side test (2026-12-21).
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - BlackLevel:
++      blackLevel: 4096
++  - Awb:
++  - Ccm:
++      ccms:
++        - ct: 4500
++          ccm: [  1.1185, -0.1395,  0.021,
++                 -0.0535,  1.066,  -0.0275,
++                 -0.022,  -0.2765,  1.2635 ]
++  - Adjust:
++      gamma: 2.4
++      contrast: 1.25
++      saturation: 1.8
++  - Agc:
++...
+-- 
+2.56.1
+
