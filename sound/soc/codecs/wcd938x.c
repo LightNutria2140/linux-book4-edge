@@ -9,6 +9,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/kernel.h>
+#include <linux/pm.h>
 #include <linux/pm_runtime.h>
 #include <linux/component.h>
 #include <sound/tlv.h>
@@ -179,10 +180,12 @@ struct wcd938x_priv {
 	bool comp2_enable;
 	bool ldoh;
 	bool mux_setup_done;
+	struct regulator *vdd_mic_bias;
+	bool vdd_mic_bias_enabled;
 };
 
 static const char * const wcd938x_supplies[] = {
-	"vdd-rxtx", "vdd-io", "vdd-buck", "vdd-mic-bias",
+	"vdd-rxtx", "vdd-io", "vdd-buck",
 };
 
 static const SNDRV_CTL_TLVD_DECLARE_DB_MINMAX(ear_pa_gain, 600, -1800);
@@ -3194,6 +3197,16 @@ static bool wcd938x_swap_gnd_mic(struct snd_soc_component *component)
 }
 
 
+static void wcd938x_disable_mic_bias(void *data)
+{
+	struct wcd938x_priv *wcd938x = data;
+
+	if (wcd938x->vdd_mic_bias_enabled) {
+		regulator_disable(wcd938x->vdd_mic_bias);
+		wcd938x->vdd_mic_bias_enabled = false;
+	}
+}
+
 static int wcd938x_populate_dt_data(struct wcd938x_priv *wcd938x, struct device *dev)
 {
 	struct wcd_mbhc_config *cfg = &wcd938x->mbhc_cfg;
@@ -3230,6 +3243,21 @@ static int wcd938x_populate_dt_data(struct wcd938x_priv *wcd938x, struct device 
 					     wcd938x_supplies);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to get and enable supplies\n");
+
+	wcd938x->vdd_mic_bias = devm_regulator_get(dev, "vdd-mic-bias");
+	if (IS_ERR(wcd938x->vdd_mic_bias))
+		return dev_err_probe(dev, PTR_ERR(wcd938x->vdd_mic_bias),
+				     "Failed to get vdd-mic-bias supply\n");
+
+	ret = regulator_enable(wcd938x->vdd_mic_bias);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "Failed to enable vdd-mic-bias supply\n");
+	wcd938x->vdd_mic_bias_enabled = true;
+
+	ret = devm_add_action_or_reset(dev, wcd938x_disable_mic_bias, wcd938x);
+	if (ret)
+		return ret;
 
 	ret = wcd_dt_parse_micbias_info(&wcd938x->common);
 	if (ret)
@@ -3525,6 +3553,38 @@ static void wcd938x_remove(struct platform_device *pdev)
 		mux_control_deselect(wcd938x->us_euro_mux);
 }
 
+static int wcd938x_suspend(struct device *dev)
+{
+	struct wcd938x_priv *wcd938x = dev_get_drvdata(dev);
+	int ret;
+
+	if (wcd938x->vdd_mic_bias_enabled) {
+		ret = regulator_disable(wcd938x->vdd_mic_bias);
+		if (ret)
+			return ret;
+		wcd938x->vdd_mic_bias_enabled = false;
+	}
+
+	return 0;
+}
+
+static int wcd938x_resume(struct device *dev)
+{
+	struct wcd938x_priv *wcd938x = dev_get_drvdata(dev);
+	int ret;
+
+	if (!wcd938x->vdd_mic_bias_enabled) {
+		ret = regulator_enable(wcd938x->vdd_mic_bias);
+		if (ret)
+			return ret;
+		wcd938x->vdd_mic_bias_enabled = true;
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(wcd938x_pm_ops, wcd938x_suspend, wcd938x_resume);
+
 #if defined(CONFIG_OF)
 static const struct of_device_id wcd938x_dt_match[] = {
 	{ .compatible = "qcom,wcd9380-codec" },
@@ -3540,6 +3600,7 @@ static struct platform_driver wcd938x_codec_driver = {
 	.driver = {
 		.name = "wcd938x_codec",
 		.of_match_table = of_match_ptr(wcd938x_dt_match),
+		.pm = pm_sleep_ptr(&wcd938x_pm_ops),
 		.suppress_bind_attrs = true,
 	},
 };
