@@ -82,6 +82,22 @@
 		pinctrl-names = "default";
 		vin-supply = <&vreg_cam_vdd_99>;
 	};
+
+	vreg_wcn_0p95: regulator-wcn-0p95 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_WCN_0P95";
+		regulator-min-microvolt = <950000>;
+		regulator-max-microvolt = <950000>;
+		vin-supply = <&vreg_wcn_3p3>;
+	};
+
+	vreg_wcn_1p9: regulator-wcn-1p9 {
+		compatible = "regulator-fixed";
+		regulator-name = "VREG_WCN_1P9";
+		regulator-min-microvolt = <1900000>;
+		regulator-max-microvolt = <1900000>;
+		vin-supply = <&vreg_wcn_3p3>;
+	};
 };
 
 &camss {
@@ -314,4 +330,23 @@
 
 &vreg_l12b_1p2 {
 	/delete-property/ regulator-always-on;
+};
+
+/*
+ * Wire VREG_WCN_3P3 through vreg_wcn_0p95/vreg_wcn_1p9 into wcn7850-pmu
+ * (matching Book4 Edge 15" and Dell XPS 13 9345; keeps regulator-boot-on).
+ * With Bluetooth blocked, both bluetooth and wlan drop in s2idle (-2.2 mA /
+ * -37 mW normalized, 27 Dec 2026).
+ */
+&vreg_wcn_3p3 {
+	/delete-property/ regulator-always-on;
+};
+
+&{/wcn7850-pmu} {
+	vdd-supply = <&vreg_wcn_0p95>;
+	vddio-supply = <&vreg_l15b_1p8>;
+	vddaon-supply = <&vreg_wcn_0p95>;
+	vdddig-supply = <&vreg_wcn_0p95>;
+	vddrfa1p2-supply = <&vreg_wcn_1p9>;
+	vddrfa1p8-supply = <&vreg_wcn_1p9>;
 };
