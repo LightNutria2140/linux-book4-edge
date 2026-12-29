@@ -139,6 +139,7 @@ static void ps883x_reset(struct ps883x_retimer *retimer)
 		return;
 
 	gpiod_set_value(retimer->reset_gpio, 1);
+	clk_disable_unprepare(retimer->xo_clk);
 	ps883x_disable_vregs(retimer);
 	retimer->in_reset = true;
 }
@@ -168,6 +169,13 @@ static int ps883x_configure(struct ps883x_retimer *retimer, int cfg0,
 		ret = ps883x_enable_vregs(retimer);
 		if (ret)
 			return ret;
+
+		ret = clk_prepare_enable(retimer->xo_clk);
+		if (ret) {
+			dev_err(dev, "failed to enable XO: %d\n", ret);
+			ps883x_disable_vregs(retimer);
+			return ret;
+		}
 
 		ps883x_release_reset(retimer);
 
@@ -464,7 +472,7 @@ static int ps883x_retimer_probe(struct i2c_client *client)
 	if (IS_ERR(retimer->sw)) {
 		ret = PTR_ERR(retimer->sw);
 		dev_err(dev, "failed to register typec switch: %d\n", ret);
-		goto err_clk_disable;
+		goto err_mux_put;
 	}
 
 	rtmr_desc.drvdata = retimer;
@@ -481,13 +489,14 @@ static int ps883x_retimer_probe(struct i2c_client *client)
 	i2c_set_clientdata(client, retimer);
 	return 0;
 
-err_switch_unregister:
-	typec_switch_unregister(retimer->sw);
 err_clk_disable:
 	clk_disable_unprepare(retimer->xo_clk);
 err_vregs_disable:
 	gpiod_set_value(retimer->reset_gpio, 1);
 	ps883x_disable_vregs(retimer);
+	goto err_mux_put;
+err_switch_unregister:
+	typec_switch_unregister(retimer->sw);
 err_mux_put:
 	typec_mux_put(retimer->typec_mux);
 err_switch_put:
@@ -503,11 +512,7 @@ static void ps883x_retimer_remove(struct i2c_client *client)
 	typec_retimer_unregister(retimer->retimer);
 	typec_switch_unregister(retimer->sw);
 
-	gpiod_set_value(retimer->reset_gpio, 1);
-
-	clk_disable_unprepare(retimer->xo_clk);
-
-	ps883x_disable_vregs(retimer);
+	ps883x_reset(retimer);
 
 	typec_mux_put(retimer->typec_mux);
 	typec_switch_put(retimer->typec_switch);
