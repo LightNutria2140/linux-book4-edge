@@ -833,6 +833,48 @@ int q6apm_graph_stop(struct q6apm_graph *graph)
 }
 EXPORT_SYMBOL_GPL(q6apm_graph_stop);
 
+/**
+ * q6apm_stop_graphs() - Stop every graph that is running on the DSP
+ *
+ * For sound cards that suspend their streams over system sleep. A graph that
+ * runs keeps the DSP awake, also when no stream feeds it any more. The graphs
+ * stay open; the next prepare and trigger of a stream start them again.
+ *
+ * The caller must make sure that no stream is opened, prepared, triggered or
+ * closed meanwhile.
+ */
+void q6apm_stop_graphs(void)
+{
+	struct audioreach_graph *ar_graph;
+	struct q6apm *apm = g_apm;
+	int ret, id = 0;
+
+	if (!apm)
+		return;
+
+	for (;; id++) {
+		/* The command below takes the lock itself */
+		mutex_lock(&apm->lock);
+		ar_graph = idr_get_next(&apm->graph_idr, &id);
+		mutex_unlock(&apm->lock);
+		if (!ar_graph)
+			break;
+
+		if (ar_graph->start_count == 0)
+			continue;
+
+		ret = audioreach_graph_mgmt_cmd(ar_graph, APM_CMD_GRAPH_STOP);
+		if (ret) {
+			/* It counts as running, so that the next suspend tries again */
+			dev_err(apm->dev, "Failed to stop graph %d: %d\n", ar_graph->id, ret);
+			continue;
+		}
+
+		ar_graph->start_count = 0;
+	}
+}
+EXPORT_SYMBOL_GPL(q6apm_stop_graphs);
+
 int q6apm_graph_flush(struct q6apm_graph *graph)
 {
 	return audioreach_graph_mgmt_cmd(graph->ar_graph, APM_CMD_GRAPH_FLUSH);

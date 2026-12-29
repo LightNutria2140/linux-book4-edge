@@ -119,6 +119,7 @@ int q6apm_graph_close(struct q6apm_graph *graph);
 int q6apm_graph_prepare(struct q6apm_graph *graph);
 int q6apm_graph_start(struct q6apm_graph *graph);
 int q6apm_graph_stop(struct q6apm_graph *graph);
+void q6apm_stop_graphs(void);
 int q6apm_graph_flush(struct q6apm_graph *graph);
 
 /* Media Format */
