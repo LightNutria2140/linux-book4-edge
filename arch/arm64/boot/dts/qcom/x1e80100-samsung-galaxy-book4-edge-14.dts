@@ -359,6 +359,22 @@
 		drive-strength = <2>;
 		bias-disable;
 	};
+
+	eusb0_reset_n: eusb0-reset-n-state {
+		pins = "gpio10";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+
+	eusb1_reset_n: eusb1-reset-n-state {
+		pins = "gpio19";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
 };
 
 &pm8550_gpios {
@@ -661,4 +677,56 @@
 	vdddig-supply = <&vreg_wcn_0p95>;
 	vddrfa1p2-supply = <&vreg_wcn_1p9>;
 	vddrfa1p8-supply = <&vreg_wcn_1p9>;
+};
+
+/*
+ * USB-C eUSB2 repeaters (NXP PTN3222), matching Book4 Edge 15" and Windows
+ * DSDT UCS0._CRS (0x4F on I2C3/0xb88000 tlmm 10, and 0x4F on I2C5/0xb90000
+ * tlmm 19). Lets Linux drop vreg_l2b_3p0, vreg_l14b_3p0, and vreg_l3d_1p8
+ * in s2idle (-3.7 mA / -63 mW normalized overnight, 28-29 Dec 2026).
+ */
+&i2c2 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	eusb0_repeater: redriver@4f {
+		compatible = "nxp,ptn3222";
+		reg = <0x4f>;
+		#phy-cells = <0>;
+
+		vdd3v3-supply = <&vreg_l2b_3p0>;
+		vdd1v8-supply = <&vreg_l3d_1p8>;
+
+		reset-gpios = <&tlmm 10 GPIO_ACTIVE_LOW>;
+
+		pinctrl-0 = <&eusb0_reset_n>;
+		pinctrl-names = "default";
+	};
+};
+
+&i2c4 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	eusb1_repeater: redriver@4f {
+		compatible = "nxp,ptn3222";
+		reg = <0x4f>;
+		#phy-cells = <0>;
+
+		vdd3v3-supply = <&vreg_l14b_3p0>;
+		vdd1v8-supply = <&vreg_l3d_1p8>;
+
+		reset-gpios = <&tlmm 19 GPIO_ACTIVE_LOW>;
+
+		pinctrl-0 = <&eusb1_reset_n>;
+		pinctrl-names = "default";
+	};
+};
+
+&usb_1_ss0_hsphy {
+	phys = <&eusb0_repeater>;
+};
+
+&usb_1_ss1_hsphy {
+	phys = <&eusb1_repeater>;
 };
