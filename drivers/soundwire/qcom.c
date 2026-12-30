@@ -667,12 +667,7 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
 
 		sdw_extract_slave_id(bus, addr, &id);
 		found = false;
-		/*
-		 * Peripherals on v2.0.0+ controllers (X1E80100, Glymur) can
-		 * come back from clock stop unattached, in Alert, or with bus
-		 * clashes. Soft-reset and re-enumerate on runtime resume instead.
-		 */
-		ctrl->clock_stop_not_supported = ctrl->version >= SWRM_VERSION_2_0_0;
+		ctrl->clock_stop_not_supported = false;
 		/* Now compare with entries */
 		list_for_each_entry_safe(slave, _s, &bus->slaves, node) {
 			if (sdw_compare_devid(slave, id) == 0) {
