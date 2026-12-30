@@ -3,7 +3,7 @@
 # Update an existing install on the Galaxy Book4 Edge 16", on the laptop itself (no Windows
 # or WSL needed). Run it as your user from a clone of this repository:
 #
-#   git clone -b book4e-16 https://github.com/LightNutria2140/linux-book4-edge.git ~/linux-book4-edge
+#   git clone -b book4e-16-7.2 https://github.com/LightNutria2140/linux-book4-edge.git ~/linux-book4-edge
 #   cd ~/linux-book4-edge && bash install/update.sh
 #
 # It:
@@ -52,6 +52,13 @@ if [ "$PULL" = 1 ]; then
 	say "Getting the newest version"
 	[ -z "$(git -C "$SRC" status --porcelain --untracked-files=no)" ] ||
 		die "the repository has local changes; commit or stash them, or use --no-pull"
+	# This branch was called book4e-16 until 2026-12-30: follow it under its new name.
+	if [ "$(git -C "$SRC" rev-parse --abbrev-ref '@{upstream}' 2>/dev/null)" = origin/book4e-16 ] &&
+	   ! git -C "$SRC" ls-remote --exit-code --heads origin book4e-16 >/dev/null 2>&1; then
+		echo "   the branch book4e-16 is now book4e-16-7.2; following it"
+		git -C "$SRC" fetch origin book4e-16-7.2:refs/remotes/origin/book4e-16-7.2
+		git -C "$SRC" branch --set-upstream-to=origin/book4e-16-7.2
+	fi
 	git -C "$SRC" pull --ff-only
 fi
 echo "   $(git -C "$SRC" log -1 --format='%h %s' 2>/dev/null || echo 'not a git checkout')"

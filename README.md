@@ -4,6 +4,8 @@ Linux & DTS to allow booting on the X1E80100 Samsung Galaxy Book4 Edge, derived 
 
 Thread: https://bugs.launchpad.net/ubuntu-concept/+bug/2084591
 
+(Note: Linux 7.3 for the 16" is in [book4e-16-7.3](https://github.com/LightNutria2140/linux-book4-edge/tree/book4e-16-7.3). This branch, book4e-16-7.2, was called book4e-16 before.)
+
 (Note: This is the 16" tmp branch. 14" dts can be found [here](https://github.com/zensanp/linux-book4-edge/tree/x1e80100-book4e-7.2-14-tmp))
 
 (Note: Most links point to zensanp's 14" repo. The features ticked below have been tested on the 16", except where listed under Known issues.)
@@ -61,7 +63,7 @@ The firmware has to come from your own Windows installation (it can't be shared)
 - WSL: open PowerShell as administrator, run `wsl --install -d Ubuntu`, then in Ubuntu:
 ```
 sudo apt update && sudo apt install -y git
-git clone --depth 1 -b book4e-16 https://github.com/LightNutria2140/linux-book4-edge.git ~/linux-book4-edge
+git clone --depth 1 -b book4e-16-7.2 https://github.com/LightNutria2140/linux-book4-edge.git ~/linux-book4-edge
 cd ~/linux-book4-edge
 ./install/wsl-prepare.sh
 ```
@@ -85,9 +87,11 @@ Each folder has its own instructions:
 On the laptop, from a clone of this repository:
 
 ```
-git clone -b book4e-16 https://github.com/LightNutria2140/linux-book4-edge.git ~/linux-book4-edge   # only the first time
+git clone -b book4e-16-7.2 https://github.com/LightNutria2140/linux-book4-edge.git ~/linux-book4-edge   # only the first time
 cd ~/linux-book4-edge && bash install/update.sh
 ```
+
+A clone made before the branch was renamed (from book4e-16) needs this once if `update.sh` stops at `git pull`: `git fetch origin && git branch -u origin/book4e-16-7.2`
 
 It gets the newest version, builds the kernel on the laptop, installs it as **Linux (Galaxy Book4 Edge 16")** and keeps the kernel you run now as **Linux, previous kernel** in case the new one doesn't start. It also refreshes the extras you installed (EL2, fingerprint import, Fn+F10, headphone jack). This works for installs made with the older instructions too: the first update finds your kernel and keeps it as the previous one. Details in [INSTALL.md](INSTALL.md#updating).
 

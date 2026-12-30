@@ -40,7 +40,7 @@ Ubuntu:
 
 ```bash
 sudo apt update && sudo apt install -y git
-git clone --depth 1 -b book4e-16 https://github.com/LightNutria2140/linux-book4-edge.git ~/linux-book4-edge
+git clone --depth 1 -b book4e-16-7.2 https://github.com/LightNutria2140/linux-book4-edge.git ~/linux-book4-edge
 cd ~/linux-book4-edge
 ./install/wsl-prepare.sh
 ```
@@ -143,7 +143,14 @@ Updates are built on the laptop, so you don't need Windows or WSL again. The
 build takes a while. Clone the repository once, if you haven't already:
 
 ```bash
-git clone -b book4e-16 https://github.com/LightNutria2140/linux-book4-edge.git ~/linux-book4-edge
+git clone -b book4e-16-7.2 https://github.com/LightNutria2140/linux-book4-edge.git ~/linux-book4-edge
+```
+
+This branch was called `book4e-16` before. In a clone made before that, run this once if
+`update.sh` stops at `git pull`:
+
+```bash
+git fetch origin && git branch -u origin/book4e-16-7.2
 ```
 
 Then, for every update:
