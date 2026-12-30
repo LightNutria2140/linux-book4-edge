@@ -25,6 +25,12 @@ properties:
   interrupts:
     maxItems: 1
 
+  cc-dir-gpios:
+    maxItems: 1
+    description:
+      Input that tells which way round the plug is. Active when the plug is
+      flipped (CC2).
+
   connector:
     $ref: /schemas/connector/usb-connector.yaml#
 
@@ -38,6 +44,7 @@ additionalProperties: false
 
 examples:
   - |
+    #include <dt-bindings/gpio/gpio.h>
     #include <dt-bindings/interrupt-controller/irq.h>
 
     i2c {
@@ -49,6 +56,7 @@ examples:
             reg = <0x33>;
             interrupt-parent = <&gpio0>;
             interrupts = <42 IRQ_TYPE_LEVEL_LOW>;
+            cc-dir-gpios = <&gpio0 121 GPIO_ACTIVE_HIGH>;
 
             connector {
                 compatible = "usb-c-connector";

@@ -11,6 +11,7 @@
 #include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
@@ -44,6 +45,7 @@
 #define S2MM006_REG_PD_STATUS2		0x14
 #define S2MM006_REG_PD_STATUS3		0x1a
 #define S2MM006_REG_SWITCH_STATUS	0x1c
+#define S2MM006_REG_ROLE_SWAP		0x25
 #define S2MM006_REG_SWITCH_COMMAND	0x4e
 #define S2MM006_REG_TX_STATUS		0x50
 #define S2MM006_REG_DP_PIN_ASSIGN	0x51
@@ -69,7 +71,21 @@
 #define S2MM006_DP_CONFIG_RECEIVED	BIT(6)
 #define S2MM006_DP_ATTENTION_RECEIVED	BIT(7)
 #define S2MM006_ENTER_USB_SUCCESS	(2 << 2)
+#define S2MM006_ROLE_SWAP_PR		BIT(4)
+/*
+ * After a dock swapped power roles itself, the chip ignored the first
+ * consumer switch command and VBUS never reached the charger. Windows
+ * resends the switch command up to five times.
+ */
+#define S2MM006_SWITCH_ATTEMPTS		5
+/* Windows asks a partner to source power a few seconds after attach. */
+#define S2MM006_PR_SWAP_DELAY_MS	3000
 #define S2MM006_MAX_CHARGE_MV		20000
+
+static bool auto_pr_swap = true;
+module_param(auto_pr_swap, bool, 0644);
+MODULE_PARM_DESC(auto_pr_swap,
+		 "Ask a DisplayPort dock or monitor we power to power us instead (default: true)");
 
 enum samsung_emuec_mode {
 	SAMSUNG_EMUEC_MODE_NONE,
@@ -83,6 +99,7 @@ struct samsung_emuec {
 	struct delayed_work work;
 	struct work_struct hpd_work;
 	struct device_node *connector;
+	struct gpio_desc *cc_dir_gpio;
 	struct drm_bridge *dp_bridge;
 	struct typec_port *port;
 	struct typec_partner *partner;
@@ -112,6 +129,9 @@ struct samsung_emuec {
 	u32 requested_rdo;
 	u32 requested_pdo;
 	u8 pd_retries;
+	u8 switch_attempts;
+	bool pr_swap_requested;
+	unsigned long attach_time;
 	struct notifier_block pm_nb;
 	bool quiesced;
 	bool wake_armed;
@@ -284,6 +304,8 @@ static void samsung_emuec_detach(struct samsung_emuec *pdic)
 	pdic->pd_retries = 0;
 	pdic->usb_mode = USB_MODE_NONE;
 	pdic->attempted_mode = SAMSUNG_EMUEC_MODE_NONE;
+	pdic->switch_attempts = 0;
+	pdic->pr_swap_requested = false;
 	pdic->voltage_uv = 0;
 	pdic->current_ua = 0;
 	if (pdic->psy)
@@ -789,6 +811,87 @@ static int samsung_emuec_register_bridge(struct samsung_emuec *pdic)
 	return devm_drm_bridge_add(dev, bridge);
 }
 
+/*
+ * A PD power role swap keeps the cable attached and the data role as it was:
+ * keep USB and DisplayPort up and only forget the old power contract.
+ */
+static void samsung_emuec_power_role_changed(struct samsung_emuec *pdic,
+					     enum typec_role power_role)
+{
+	usb_power_delivery_unregister_capabilities(pdic->source_caps);
+	pdic->source_caps = NULL;
+	if (pdic->partner_pd) {
+		typec_partner_set_usb_power_delivery(pdic->partner, NULL);
+		usb_power_delivery_unregister(pdic->partner_pd);
+		pdic->partner_pd = NULL;
+	}
+
+	dev_info(&pdic->client->dev, "power role swapped to %s\n",
+		 power_role == TYPEC_SINK ? "sink" : "source");
+	pdic->power_role = power_role;
+	pdic->requested_rdo = 0;
+	pdic->requested_pdo = 0;
+	pdic->pd_retries = 0;
+	pdic->voltage_uv = 0;
+	pdic->current_ua = 0;
+	typec_set_pwr_opmode(pdic->port, TYPEC_PWR_MODE_USB);
+	power_supply_changed(pdic->psy);
+}
+
+static void samsung_emuec_request_pr_swap(struct samsung_emuec *pdic)
+{
+	u8 value;
+	int ret;
+
+	pdic->pr_swap_requested = true;
+
+	ret = samsung_emuec_read(pdic, S2MM006_REG_ROLE_SWAP, &value,
+				 sizeof(value));
+	if (!ret) {
+		value |= S2MM006_ROLE_SWAP_PR;
+		ret = samsung_emuec_write(pdic, S2MM006_REG_ROLE_SWAP, &value,
+					  sizeof(value));
+	}
+	if (ret)
+		dev_warn(&pdic->client->dev,
+			 "failed to request power role swap: %d\n", ret);
+	else
+		dev_info(&pdic->client->dev,
+			 "asked the partner to supply power (PR_Swap)\n");
+}
+
+/*
+ * The board has a pin per port that follows the plug (Windows EmuEC.sys
+ * "cc_dir_gpiolevel": 0 = unflipped, 1 = flipped). Where it is described,
+ * it decides; otherwise the CC pin the controller reports does.
+ */
+static enum typec_orientation
+samsung_emuec_get_orientation(struct samsung_emuec *pdic,
+			      enum typec_orientation reported)
+{
+	enum typec_orientation orientation;
+	int value;
+
+	if (!pdic->cc_dir_gpio || reported == TYPEC_ORIENTATION_NONE)
+		return reported;
+
+	/* The plug cannot turn without a detach. */
+	if (pdic->orientation != TYPEC_ORIENTATION_NONE)
+		return pdic->orientation;
+
+	value = gpiod_get_value_cansleep(pdic->cc_dir_gpio);
+	if (value < 0)
+		return reported;
+
+	orientation = value ? TYPEC_ORIENTATION_REVERSE : TYPEC_ORIENTATION_NORMAL;
+	if (orientation != reported)
+		dev_info(&pdic->client->dev,
+			 "CC pin and direction pin disagree, using the pin (%s)\n",
+			 value ? "flipped" : "unflipped");
+
+	return orientation;
+}
+
 static void samsung_emuec_sync(struct work_struct *work)
 {
 	struct samsung_emuec *pdic = container_of(to_delayed_work(work),
@@ -843,6 +946,7 @@ static void samsung_emuec_sync(struct work_struct *work)
 	orientation = (cc_pin & 0x3) == 1 ? TYPEC_ORIENTATION_NORMAL :
 		      (cc_pin & 0x3) == 2 ? TYPEC_ORIENTATION_REVERSE :
 					     TYPEC_ORIENTATION_NONE;
+	orientation = samsung_emuec_get_orientation(pdic, orientation);
 	power_role = pd & BIT(3) ? TYPEC_SOURCE : TYPEC_SINK;
 	data_role = pd & BIT(2) ? TYPEC_HOST : TYPEC_DEVICE;
 	vbus_present = bc & BIT(0);
@@ -867,10 +971,15 @@ static void samsung_emuec_sync(struct work_struct *work)
 		  S2MM006_PROVIDER_COMMAND : S2MM006_CONSUMER_COMMAND;
 	status_bit = mode == SAMSUNG_EMUEC_MODE_PROVIDER ? BIT(0) : BIT(1);
 
-	if (pdic->attempted_mode != mode)
+	if (pdic->attempted_mode != mode) {
 		pdic->attempted_mode = SAMSUNG_EMUEC_MODE_NONE;
+		pdic->switch_attempts = 0;
+	}
 
-	if (!(sw & status_bit) && pdic->attempted_mode != mode) {
+	/* Resend while the path stays off, as the Windows driver does. */
+	if (!(sw & status_bit) &&
+	    pdic->switch_attempts < S2MM006_SWITCH_ATTEMPTS) {
+		pdic->switch_attempts++;
 		ret = samsung_emuec_write(pdic, S2MM006_REG_SWITCH_COMMAND,
 					 &command, sizeof(command));
 		if (ret)
@@ -880,6 +989,12 @@ static void samsung_emuec_sync(struct work_struct *work)
 				 "provider" : "consumer", ret);
 		else
 			pdic->attempted_mode = mode;
+		if (pdic->switch_attempts > 1)
+			dev_info(&pdic->client->dev,
+				 "%s path still off, resent switch command (%u/%u)\n",
+				 mode == SAMSUNG_EMUEC_MODE_PROVIDER ?
+				 "provider" : "consumer",
+				 pdic->switch_attempts, S2MM006_SWITCH_ATTEMPTS);
 	}
 
 	if (!(sw & status_bit) ||
@@ -891,9 +1006,10 @@ static void samsung_emuec_sync(struct work_struct *work)
 		return;
 	}
 
-	if (pdic->attached && (pdic->power_role != power_role ||
-			       pdic->data_role != data_role))
+	if (pdic->attached && pdic->data_role != data_role)
 		samsung_emuec_detach(pdic);
+	else if (pdic->attached && pdic->power_role != power_role)
+		samsung_emuec_power_role_changed(pdic, power_role);
 
 	if (!pdic->attached) {
 		partner_desc.usb_pd = power_role == TYPEC_SINK;
@@ -908,6 +1024,7 @@ static void samsung_emuec_sync(struct work_struct *work)
 		}
 
 		pdic->attached = true;
+		pdic->attach_time = jiffies;
 		pdic->power_role = power_role;
 		pdic->data_role = data_role;
 		typec_port_set_usb_mode(pdic->port, USB_MODE_NONE);
@@ -973,6 +1090,13 @@ static void samsung_emuec_sync(struct work_struct *work)
 
 	if (power_role == TYPEC_SINK && consumer_path_active)
 		samsung_emuec_update_pd(pdic);
+
+	/* A dock or monitor that we power may be able to power us instead. */
+	if (auto_pr_swap && power_role == TYPEC_SOURCE && pdic->dp_active &&
+	    !pdic->pr_swap_requested &&
+	    time_after(jiffies, pdic->attach_time +
+			       msecs_to_jiffies(S2MM006_PR_SWAP_DELAY_MS)))
+		samsung_emuec_request_pr_swap(pdic);
 
 	if (pdic->dp_active)
 		mod_delayed_work(system_dfl_wq, &pdic->work,
@@ -1095,6 +1219,11 @@ static int samsung_emuec_probe(struct i2c_client *client)
 				&status, sizeof(status));
 	if (ret)
 		return dev_err_probe(dev, ret, "unable to read PDIC status\n");
+
+	pdic->cc_dir_gpio = devm_gpiod_get_optional(dev, "cc-dir", GPIOD_IN);
+	if (IS_ERR(pdic->cc_dir_gpio))
+		return dev_err_probe(dev, PTR_ERR(pdic->cc_dir_gpio),
+				     "unable to get the plug direction pin\n");
 
 	pdic->connector = of_get_child_by_name(dev->of_node, "connector");
 	if (!pdic->connector)
