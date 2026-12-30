@@ -7,6 +7,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <media/v4l2-cci.h>
@@ -34,6 +35,7 @@
 #define OV02C10_EXPOSURE_MIN		4
 #define OV02C10_EXPOSURE_MAX_MARGIN	8
 #define OV02C10_EXPOSURE_STEP		1
+#define OV02C10_EXPOSURE_DEFAULT	0x046c
 
 /* Analog gain controls from sensor */
 #define OV02C10_REG_ANALOG_GAIN		CCI_REG16(0x3508)
@@ -342,6 +344,26 @@ static const s64 link_freq_menu_items[] = {
 	OV02C10_LINK_FREQ_400MHZ,
 };
 
+/*
+ * On the Samsung Galaxy Book4 Edge 16" the default 2-lane PLL setup gives a
+ * CSI-2 link where about a quarter of the packets fail their CRC and no frame
+ * ever completes. The Windows driver for this module programs PLL1 with
+ * 0x0303 = 0x06 and 0x0305 = 0x71 and leaves 0x0316 at its reset value; with
+ * those settings the link is error free. The pixel rate was measured from
+ * the resulting frame rate (32.56 fps at HTS 2280 / VTS 2328).
+ *
+ * They are used on the 16" model, which has its own machine compatible; the
+ * 14" model is untested with them. The module parameter overrides the choice.
+ */
+static int alt_pll = -1;
+module_param(alt_pll, int, 0444);
+MODULE_PARM_DESC(alt_pll,
+		 "Use the Windows 2-lane PLL settings (-1: on the Galaxy Book4 Edge 16\" only (default), 0: never, 1: always)");
+
+#define OV02C10_ALT_PLL_PRE_DIV		0x06
+#define OV02C10_ALT_PLL_MULT		0x71
+#define OV02C10_ALT_PLL_PIXEL_RATE	172800000ULL
+
 static const struct ov02c10_mode supported_modes[] = {
 	{
 		.width = 1928,
@@ -389,6 +411,11 @@ struct ov02c10 {
 	/* MIPI lane info */
 	u32 link_freq_index;
 	u8 mipi_lanes;
+	bool alt_pll;
+
+	/* Both protected by the subdev state lock */
+	bool streaming;
+	bool blocked;
 };
 
 static inline struct ov02c10 *to_ov02c10(struct v4l2_subdev *subdev)
@@ -508,6 +535,8 @@ static int ov02c10_init_controls(struct ov02c10 *ov02c10)
 	/* MIPI lanes are DDR -> use link-freq * 2 */
 	pixel_rate = div_u64(link_freq_menu_items[ov02c10->link_freq_index] *
 			     2 * ov02c10->mipi_lanes, OV02C10_RGB_DEPTH);
+	if (ov02c10->alt_pll && ov02c10->mipi_lanes == 2)
+		pixel_rate = OV02C10_ALT_PLL_PIXEL_RATE;
 
 	ov02c10->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &ov02c10_ctrl_ops,
 						V4L2_CID_PIXEL_RATE, 0,
@@ -545,7 +574,8 @@ static int ov02c10_init_controls(struct ov02c10 *ov02c10)
 					      OV02C10_EXPOSURE_MIN,
 					      exposure_max,
 					      OV02C10_EXPOSURE_STEP,
-					      exposure_max);
+					      min_t(s64, exposure_max,
+						    OV02C10_EXPOSURE_DEFAULT));
 
 	v4l2_ctrl_new_std(ctrl_hdlr, &ov02c10_ctrl_ops, V4L2_CID_HFLIP,
 			  0, 1, 1, 0);
@@ -605,8 +635,26 @@ static int ov02c10_enable_streams(struct v4l2_subdev *sd,
 
 	reg_sequence = mode->lane_settings[ov02c10->mipi_lanes - 1];
 	sequence_length = mode->lane_settings_length[ov02c10->mipi_lanes - 1];
-	ret = regmap_multi_reg_write(ov02c10->regmap,
-				     reg_sequence, sequence_length);
+	if (ov02c10->alt_pll && ov02c10->mipi_lanes == 2) {
+		for (int i = 0; i < sequence_length; i++) {
+			/* Leave 0x0316 at its reset value, as Windows does */
+			if (reg_sequence[i].reg == 0x0316)
+				continue;
+			ret = regmap_write(ov02c10->regmap, reg_sequence[i].reg,
+					   reg_sequence[i].def);
+			if (ret)
+				break;
+		}
+		if (!ret)
+			ret = regmap_write(ov02c10->regmap, 0x0303,
+					   OV02C10_ALT_PLL_PRE_DIV);
+		if (!ret)
+			ret = regmap_write(ov02c10->regmap, 0x0305,
+					   OV02C10_ALT_PLL_MULT);
+	} else {
+		ret = regmap_multi_reg_write(ov02c10->regmap,
+					     reg_sequence, sequence_length);
+	}
 	if (ret) {
 		dev_err(ov02c10->dev, "failed to write lane settings\n");
 		goto out;
@@ -616,10 +664,14 @@ static int ov02c10_enable_streams(struct v4l2_subdev *sd,
 	if (ret)
 		goto out;
 
-	ret = cci_write(ov02c10->regmap, OV02C10_REG_STREAM_CONTROL, 1, NULL);
+	/* While blocked, all is set up but the sensor stays in standby */
+	ret = cci_write(ov02c10->regmap, OV02C10_REG_STREAM_CONTROL,
+			!ov02c10->blocked, NULL);
 out:
 	if (ret)
 		pm_runtime_put(ov02c10->dev);
+	else
+		ov02c10->streaming = true;
 
 	return ret;
 }
@@ -630,6 +682,7 @@ static int ov02c10_disable_streams(struct v4l2_subdev *sd,
 {
 	struct ov02c10 *ov02c10 = to_ov02c10(sd);
 
+	ov02c10->streaming = false;
 	cci_write(ov02c10->regmap, OV02C10_REG_STREAM_CONTROL, 0, NULL);
 	pm_runtime_put(ov02c10->dev);
 
@@ -755,6 +808,40 @@ static int ov02c10_enum_frame_size(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int ov02c10_get_selection(struct v4l2_subdev *sd,
+				 struct v4l2_subdev_state *sd_state,
+				 struct v4l2_subdev_selection *sel)
+{
+	struct v4l2_rect bounds = {
+		.left = 0,
+		.top = 0,
+		.width = supported_modes[0].width,
+		.height = supported_modes[0].height,
+	};
+	struct v4l2_rect crop = {
+		.left = 0,
+		.top = 0,
+		.width = supported_modes[0].width,
+		.height = supported_modes[0].height,
+	};
+
+	if (sel->pad != 0)
+		return -EINVAL;
+
+	switch (sel->target) {
+	case V4L2_SEL_TGT_CROP:
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+		sel->r = crop;
+		return 0;
+	case V4L2_SEL_TGT_NATIVE_SIZE:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+		sel->r = bounds;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 static int ov02c10_init_state(struct v4l2_subdev *sd,
 			      struct v4l2_subdev_state *sd_state)
 {
@@ -763,6 +850,35 @@ static int ov02c10_init_state(struct v4l2_subdev *sd,
 
 	return 0;
 }
+
+#ifdef CONFIG_VIDEO_ADV_DEBUG
+static int ov02c10_get_register(struct v4l2_subdev *sd,
+				struct v4l2_dbg_register *reg)
+{
+	struct ov02c10 *ov02c10 = to_ov02c10(sd);
+	int ret;
+	u64 val;
+
+	if (reg->reg & ~0xffff)
+		return -EINVAL;
+
+	reg->size = 1;
+
+	ret = cci_read(ov02c10->regmap, CCI_REG8(reg->reg), &val, NULL);
+	if (ret)
+		return ret;
+
+	reg->val = (__u64)val;
+
+	return 0;
+}
+#endif
+
+static const struct v4l2_subdev_core_ops ov02c10_core_ops = {
+#ifdef CONFIG_VIDEO_ADV_DEBUG
+	.g_register = ov02c10_get_register,
+#endif
+};
 
 static const struct v4l2_subdev_video_ops ov02c10_video_ops = {
 	.s_stream = v4l2_subdev_s_stream_helper,
@@ -773,11 +889,13 @@ static const struct v4l2_subdev_pad_ops ov02c10_pad_ops = {
 	.get_fmt = v4l2_subdev_get_fmt,
 	.enum_mbus_code = ov02c10_enum_mbus_code,
 	.enum_frame_size = ov02c10_enum_frame_size,
+	.get_selection = ov02c10_get_selection,
 	.enable_streams = ov02c10_enable_streams,
 	.disable_streams = ov02c10_disable_streams,
 };
 
 static const struct v4l2_subdev_ops ov02c10_subdev_ops = {
+	.core = &ov02c10_core_ops,
 	.video = &ov02c10_video_ops,
 	.pad = &ov02c10_pad_ops,
 };
@@ -885,6 +1003,10 @@ static int ov02c10_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	ov02c10->dev = &client->dev;
+	ov02c10->alt_pll = alt_pll < 0 ?
+		of_machine_is_compatible("samsung,galaxy-book4-edge-16") : alt_pll;
+	if (ov02c10->alt_pll)
+		dev_info(ov02c10->dev, "using the Windows PLL settings\n");
 
 	ov02c10->img_clk = devm_v4l2_sensor_clk_get(ov02c10->dev, NULL);
 	if (IS_ERR(ov02c10->img_clk))
@@ -996,9 +1118,58 @@ static const struct of_device_id ov02c10_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, ov02c10_of_match);
 
+/*
+ * Privacy switch: while camera_block is 1 the sensor sends no picture, however
+ * an application reaches it. Streams can still be started, so applications see
+ * a camera without frames; they get the picture when it is unblocked. (Refusing
+ * the start would leave the rest of the CAMSS pipeline enabled.)
+ */
+static ssize_t camera_block_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(to_ov02c10(sd)->blocked));
+}
+
+static ssize_t camera_block_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct ov02c10 *ov02c10 = to_ov02c10(sd);
+	struct v4l2_subdev_state *state;
+	bool blocked;
+	int ret;
+
+	ret = kstrtobool(buf, &blocked);
+	if (ret)
+		return ret;
+
+	state = v4l2_subdev_lock_and_get_active_state(sd);
+	if (ov02c10->blocked != blocked) {
+		/* Applies to the next stream even if changing this one fails */
+		WRITE_ONCE(ov02c10->blocked, blocked);
+		if (ov02c10->streaming)
+			ret = cci_write(ov02c10->regmap,
+					OV02C10_REG_STREAM_CONTROL, !blocked, NULL);
+	}
+	v4l2_subdev_unlock_state(state);
+
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(camera_block);
+
+static struct attribute *ov02c10_attrs[] = {
+	&dev_attr_camera_block.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(ov02c10);
+
 static struct i2c_driver ov02c10_i2c_driver = {
 	.driver = {
 		.name = "ov02c10",
+		.dev_groups = ov02c10_groups,
 		.pm = pm_sleep_ptr(&ov02c10_pm_ops),
 		.acpi_match_table = ACPI_PTR(ov02c10_acpi_ids),
 		.of_match_table = ov02c10_of_match,
