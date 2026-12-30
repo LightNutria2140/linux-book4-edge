@@ -17,9 +17,11 @@
 		pinctrl-0 = <&cam_indicator_en>;
 		pinctrl-names = "default";
 
-		/* Blue light next to the camera, lit by the camera driver while streaming */
+		/*
+		 * Blue light next to the camera, lit by the camera driver while streaming.
+		 * No label: the LED is "blue:indicator" as in the 7.2 tree (settings app).
+		 */
 		cam_privacy_led: led-camera-indicator {
-			label = "blue:camera-indicator";
 			function = LED_FUNCTION_INDICATOR;
 			color = <LED_COLOR_ID_BLUE>;
 			gpios = <&tlmm 110 GPIO_ACTIVE_HIGH>;
