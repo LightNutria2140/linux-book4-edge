@@ -6,13 +6,25 @@
  * through the ENE KB9058 EC mailbox, and report EC hotkey events.
  * The NP750XQB ACPI ECTC, BATC and ADP1 methods describe the battery
  * register layout used here.
+ * Fn+F1 (Samsung Settings key) is reported as KEY_PROG1 and Fn+F10 ("block
+ * recording") as the microphone mute key.
+ * The fan/performance mode is a platform profile and, for the Galaxy Book4
+ * Edge settings app, also the performance_mode sysfs file.
+ * The battery charge limit ("Protect battery" in Samsung Settings) is
+ * charge_control_end_threshold. The EC keeps it across restarts but not
+ * across a BIOS reset; Windows sends it again at every start, here that is
+ * left to userspace.
+ * The EC runs the fan itself and reports its level (0-4) in type 4 event
+ * packets; hwmon fan1_input turns that into the firmware's FAN0 RPM table.
  */
 
 #include <linux/bitops.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
+#include <linux/hwmon.h>
 #include <linux/i2c.h>
+#include <linux/input.h>
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/leds.h>
@@ -37,6 +49,32 @@
 #define GALAXYBOOK_EC_SET_ADAPTER_INFO	0x91
 #define GALAXYBOOK_EC_MAX_INPUT_MW	65000
 #define GALAXYBOOK_EC_MAX_INPUT_MV	20000
+
+/* EC event packet: [type, length, code/value, ...] */
+#define GALAXYBOOK_EC_EVENT_TYPE_HOTKEY		0x01
+#define GALAXYBOOK_EC_EVENT_TYPE_FAN		0x04	/* byte 2: fan level 0-4 */
+
+/* FAN0.FANT in the Galaxy Book4 Edge DSDT: RPM for fan levels 1-4 */
+static const unsigned int galaxybook_fan_rpm[] = { 0, 2800, 3300, 3700, 4700 };
+
+/* Hotkey codes, byte 2 of a type 1 packet */
+#define GALAXYBOOK_EC_EVENT_SETTINGS		0x01	/* Fn+F1 */
+#define GALAXYBOOK_EC_EVENT_KBD_BACKLIGHT	0x09	/* Fn+F9 */
+#define GALAXYBOOK_EC_EVENT_BLOCK_RECORDING	0x0a	/* Fn+F10 */
+#define GALAXYBOOK_EC_EVENT_PERFORMANCE		0x0b	/* Fn+F11 */
+
+/*
+ * Extended command 0xe9, as used by the Windows Samsung Settings service (and,
+ * through ACPI, by the x86 samsung-galaxybook driver). Payload: function,
+ * value. The answer is in the first data byte. A limit of 0 means none.
+ */
+#define GALAXYBOOK_EC_CMD_POWER_MANAGEMENT	0xe9
+#define GALAXYBOOK_EC_CHARGE_LIMIT_SET		0x90
+#define GALAXYBOOK_EC_CHARGE_LIMIT_GET		0x91
+#define GALAXYBOOK_EC_CHARGE_LIMIT_SUPPORT	0x92
+#define GALAXYBOOK_EC_CHARGE_LIMIT_SUPPORTED	0xaa
+/* Samsung Settings offers 50-90; some models misbehave below 30. */
+#define GALAXYBOOK_EC_CHARGE_LIMIT_MIN		50
 
 #define GALAXYBOOK_EC_BAT_PRESENT	BIT(0)
 #define GALAXYBOOK_EC_AC_PRESENT	BIT(2)
@@ -63,6 +101,9 @@ struct samsung_galaxybook_ec {
 	struct power_supply *battery;
 	struct power_supply *ac;
 	struct led_classdev kbd_backlight;
+	struct input_dev *input;
+	int charge_limit;	/* percent, 0 = no limit, -1 = not supported */
+	int fan_level;		/* last EC fan level, -1 until the EC reports one */
 	struct device *profile_dev;
 	enum platform_profile_option profile;
 	/* Serializes mailbox transactions and cached supply/profile state. */
@@ -140,6 +181,82 @@ static int galaxybook_ec_write_command(struct samsung_galaxybook_ec *ec,
 		return ret < 0 ? ret : -EIO;
 
 	return galaxybook_ec_wait_ready(ec->client);
+}
+
+/* Run a charge limit function and return the EC's answer. Caller holds lock. */
+static int galaxybook_charge_limit_query(struct samsung_galaxybook_ec *ec,
+					 u8 function, u8 value)
+{
+	u8 data[] = { function, value };
+	u8 answer;
+	int ret;
+
+	ret = galaxybook_ec_write_command(ec, GALAXYBOOK_EC_CMD_POWER_MANAGEMENT,
+					 data, sizeof(data));
+	if (ret)
+		return ret;
+	ret = galaxybook_ec_read_mailbox(ec->client, 0xf480, &answer);
+	return ret ? ret : answer;
+}
+
+/* Returns the limit in percent, 0 for none. Caller holds lock. */
+static int galaxybook_charge_limit_read(struct samsung_galaxybook_ec *ec)
+{
+	int ret = galaxybook_charge_limit_query(ec, GALAXYBOOK_EC_CHARGE_LIMIT_GET, 0);
+
+	return ret > 100 ? -EIO : ret;
+}
+
+static void galaxybook_charge_limit_init(struct samsung_galaxybook_ec *ec)
+{
+	int ret;
+
+	guard(mutex)(&ec->lock);
+
+	ec->charge_limit = -1;
+	ret = galaxybook_charge_limit_query(ec, GALAXYBOOK_EC_CHARGE_LIMIT_SUPPORT, 0);
+	if (ret == GALAXYBOOK_EC_CHARGE_LIMIT_SUPPORTED) {
+		ret = galaxybook_charge_limit_read(ec);
+		if (ret >= 0) {
+			ec->charge_limit = ret;
+			dev_info(&ec->client->dev, "battery charge limit: %d%%\n",
+				 ret ?: 100);
+			return;
+		}
+	}
+	dev_info(&ec->client->dev, "battery charge limit not available (%d)\n", ret);
+}
+
+static int galaxybook_charge_limit_set(struct samsung_galaxybook_ec *ec, int percent)
+{
+	int ret;
+
+	if (percent < GALAXYBOOK_EC_CHARGE_LIMIT_MIN || percent > 100)
+		return -EINVAL;
+	if (percent == 100)
+		percent = 0;
+
+	guard(mutex)(&ec->lock);
+
+	if (percent == ec->charge_limit)
+		return 0;
+
+	/* Samsung Settings turns an active limit off before changing it. */
+	if (percent && ec->charge_limit > 0) {
+		ret = galaxybook_charge_limit_query(ec, GALAXYBOOK_EC_CHARGE_LIMIT_SET, 0);
+		if (ret < 0)
+			return ret;
+	}
+	ret = galaxybook_charge_limit_query(ec, GALAXYBOOK_EC_CHARGE_LIMIT_SET, percent);
+	if (ret < 0)
+		return ret;
+
+	/* Report what the EC really uses now. */
+	ret = galaxybook_charge_limit_read(ec);
+	if (ret < 0)
+		return ret;
+	ec->charge_limit = ret;
+	return ret == percent ? 0 : -EIO;
 }
 
 static int galaxybook_charger_contract(struct power_supply *psy,
@@ -402,6 +519,8 @@ static enum power_supply_property galaxybook_battery_properties[] = {
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 	POWER_SUPPLY_PROP_MODEL_NAME,
+	/* Must stay last: left out when the EC has no charge limit. */
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
 
 /*
@@ -481,6 +600,11 @@ static int galaxybook_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_MODEL_NAME:
 		val->strval = "Samsung Galaxy Book Battery";
 		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (ec->charge_limit < 0)
+			return -ENODATA;
+		value = ec->charge_limit ?: 100;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -491,6 +615,28 @@ static int galaxybook_battery_get_property(struct power_supply *psy,
 
 	val->intval = value;
 	return 0;
+}
+
+static int galaxybook_battery_set_property(struct power_supply *psy,
+					   enum power_supply_property prop,
+					   const union power_supply_propval *val)
+{
+	struct samsung_galaxybook_ec *ec = power_supply_get_drvdata(psy);
+	int ret;
+
+	if (prop != POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD)
+		return -EINVAL;
+
+	ret = galaxybook_charge_limit_set(ec, val->intval);
+	if (!ret)
+		power_supply_changed(psy);
+	return ret;
+}
+
+static int galaxybook_battery_property_is_writeable(struct power_supply *psy,
+						    enum power_supply_property prop)
+{
+	return prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
 }
 
 static int galaxybook_ac_get_property(struct power_supply *psy,
@@ -558,6 +704,16 @@ static const struct power_supply_desc galaxybook_battery_desc = {
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = galaxybook_battery_properties,
 	.num_properties = ARRAY_SIZE(galaxybook_battery_properties),
+	.get_property = galaxybook_battery_get_property,
+	.set_property = galaxybook_battery_set_property,
+	.property_is_writeable = galaxybook_battery_property_is_writeable,
+};
+
+static const struct power_supply_desc galaxybook_battery_no_limit_desc = {
+	.name = "samsung-galaxybook-battery",
+	.type = POWER_SUPPLY_TYPE_BATTERY,
+	.properties = galaxybook_battery_properties,
+	.num_properties = ARRAY_SIZE(galaxybook_battery_properties) - 1,
 	.get_property = galaxybook_battery_get_property,
 };
 
@@ -627,6 +783,131 @@ static const struct platform_profile_ops galaxybook_profile_ops = {
 	.profile_set = galaxybook_profile_set,
 };
 
+/* performance_mode values, in Fn+F11 order */
+static const char * const galaxybook_profile_names[] = {
+	"quiet", "balanced", "performance",
+};
+static const enum platform_profile_option galaxybook_profiles[] = {
+	PLATFORM_PROFILE_QUIET, PLATFORM_PROFILE_BALANCED,
+	PLATFORM_PROFILE_PERFORMANCE,
+};
+
+static int galaxybook_profile_index(enum platform_profile_option profile)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(galaxybook_profiles); i++)
+		if (galaxybook_profiles[i] == profile)
+			return i;
+	return -1;
+}
+
+/* No EC getter exists: this is the last mode the EC accepted. */
+static ssize_t performance_mode_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct samsung_galaxybook_ec *ec = dev_get_drvdata(dev);
+	int i;
+
+	if (!ec->profile_dev)
+		return -ENODEV;
+	scoped_guard(mutex, &ec->lock)
+		i = galaxybook_profile_index(ec->profile);
+	return sysfs_emit(buf, "%s\n", i < 0 ? "unknown" : galaxybook_profile_names[i]);
+}
+
+static ssize_t performance_mode_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct samsung_galaxybook_ec *ec = dev_get_drvdata(dev);
+	int ret;
+
+	if (!ec->profile_dev)
+		return -ENODEV;
+	ret = sysfs_match_string(galaxybook_profile_names, buf);
+	if (ret < 0)
+		return ret;
+
+	ret = galaxybook_profile_set(dev, galaxybook_profiles[ret]);
+	if (ret)
+		return ret;
+	platform_profile_notify(ec->profile_dev);
+	sysfs_notify(&dev->kobj, NULL, "performance_mode");
+	return count;
+}
+static DEVICE_ATTR_RW(performance_mode);
+
+static ssize_t performance_mode_choices_show(struct device *dev,
+					     struct device_attribute *attr,
+					     char *buf)
+{
+	return sysfs_emit(buf, "quiet balanced performance\n");
+}
+static DEVICE_ATTR_RO(performance_mode_choices);
+
+static struct attribute *galaxybook_ec_attrs[] = {
+	&dev_attr_performance_mode.attr,
+	&dev_attr_performance_mode_choices.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(galaxybook_ec);
+
+static umode_t galaxybook_hwmon_is_visible(const void *data,
+					   enum hwmon_sensor_types type,
+					   u32 attr, int channel)
+{
+	return 0444;
+}
+
+static int galaxybook_hwmon_read(struct device *dev,
+				 enum hwmon_sensor_types type, u32 attr,
+				 int channel, long *val)
+{
+	struct samsung_galaxybook_ec *ec = dev_get_drvdata(dev);
+	int level = READ_ONCE(ec->fan_level);
+
+	if (level < 0)
+		return -ENODATA;	/* no fan event from the EC yet */
+	*val = galaxybook_fan_rpm[level];
+	return 0;
+}
+
+static int galaxybook_hwmon_read_string(struct device *dev,
+					enum hwmon_sensor_types type, u32 attr,
+					int channel, const char **str)
+{
+	*str = "EC fan (level)";
+	return 0;
+}
+
+static const struct hwmon_ops galaxybook_hwmon_ops = {
+	.is_visible = galaxybook_hwmon_is_visible,
+	.read = galaxybook_hwmon_read,
+	.read_string = galaxybook_hwmon_read_string,
+};
+
+static const struct hwmon_channel_info * const galaxybook_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(fan, HWMON_F_INPUT | HWMON_F_LABEL),
+	NULL
+};
+
+static const struct hwmon_chip_info galaxybook_hwmon_chip = {
+	.ops = &galaxybook_hwmon_ops,
+	.info = galaxybook_hwmon_info,
+};
+
+static void galaxybook_ec_report_key(struct samsung_galaxybook_ec *ec,
+				     unsigned int code)
+{
+	if (!ec->input)
+		return;
+	input_report_key(ec->input, code, 1);
+	input_sync(ec->input);
+	input_report_key(ec->input, code, 0);
+	input_sync(ec->input);
+}
+
 static bool galaxybook_ec_handle_event(struct samsung_galaxybook_ec *ec)
 {
 	u8 event[12];
@@ -645,20 +926,50 @@ static bool galaxybook_ec_handle_event(struct samsung_galaxybook_ec *ec)
 		return false;
 	}
 
-	if (event[0] != 0x01)
+	dev_dbg(&ec->client->dev, "EC event: %*ph\n", (int)sizeof(event), event);
+
+	if (event[0] == GALAXYBOOK_EC_EVENT_TYPE_FAN) {
+		/* FAN0._FST treats level 5 as 4 */
+		WRITE_ONCE(ec->fan_level, min_t(int, event[2], 4));
+		return true;
+	}
+
+	if (event[0] != GALAXYBOOK_EC_EVENT_TYPE_HOTKEY)
 		return false;
 
-	if (event[2] == 0x0b) {
+	/*
+	 * Fn+F10 carries no on/off state (byte 4 is always 1), so leave the
+	 * state to userspace: desktops mute the microphone and show an
+	 * on-screen indicator for KEY_MICMUTE.
+	 */
+	if (event[2] == GALAXYBOOK_EC_EVENT_BLOCK_RECORDING) {
+		galaxybook_ec_report_key(ec, KEY_MICMUTE);
+		return true;
+	}
+
+	/*
+	 * Fn+F1 opens Samsung Settings on Windows. KEY_PROG1 rather than
+	 * KEY_CONFIG, which desktops already bind to their own settings app.
+	 */
+	if (event[2] == GALAXYBOOK_EC_EVENT_SETTINGS) {
+		galaxybook_ec_report_key(ec, KEY_PROG1);
+		return true;
+	}
+
+	if (event[2] == GALAXYBOOK_EC_EVENT_PERFORMANCE) {
 		if (ec->profile_dev) {
 			ret = platform_profile_cycle();
 			if (ret)
 				dev_warn_ratelimited(&ec->client->dev,
 						     "failed to cycle platform profile: %d\n", ret);
+			else
+				sysfs_notify(&ec->client->dev.kobj, NULL,
+					     "performance_mode");
 		}
 		return true;
 	}
 
-	if (event[2] == 0x09) {
+	if (event[2] == GALAXYBOOK_EC_EVENT_KBD_BACKLIGHT) {
 		if (ec->kbd_backlight.dev) {
 			brightness = (ec->kbd_backlight.brightness + 1) %
 				     (ec->kbd_backlight.max_brightness + 1);
@@ -727,16 +1038,20 @@ static int samsung_galaxybook_ec_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	ec->client = client;
+	ec->fan_level = -1;
 	mutex_init(&ec->lock);
 
 	ret = galaxybook_battery_refresh(ec, &ec->data);
 	if (ret)
 		return dev_err_probe(&client->dev, ret, "failed to read EC battery\n");
 	ec->refreshed = jiffies;
+	galaxybook_charge_limit_init(ec);
 
 	cfg.drv_data = ec;
 	cfg.fwnode = dev_fwnode(&client->dev);
 	ec->battery = devm_power_supply_register(&client->dev,
+						  ec->charge_limit < 0 ?
+						  &galaxybook_battery_no_limit_desc :
 						  &galaxybook_battery_desc, &cfg);
 	if (IS_ERR(ec->battery))
 		return dev_err_probe(&client->dev, PTR_ERR(ec->battery),
@@ -792,7 +1107,32 @@ static int samsung_galaxybook_ec_probe(struct i2c_client *client)
 					     "failed to initialize EC event interface\n");
 	}
 
+	ec->input = devm_input_allocate_device(&client->dev);
+	if (!ec->input)
+		return -ENOMEM;
+	ec->input->name = "Samsung Galaxy Book EC hotkeys";
+	ec->input->phys = "samsung-galaxybook-ec/input0";
+	ec->input->id.bustype = BUS_I2C;
+	input_set_capability(ec->input, EV_KEY, KEY_MICMUTE);
+	input_set_capability(ec->input, EV_KEY, KEY_PROG1);
+	ret = input_register_device(ec->input);
+	if (ret)
+		return dev_err_probe(&client->dev, ret,
+				     "failed to register hotkey input device\n");
+
 	i2c_set_clientdata(client, ec);
+
+	if (ec->events) {
+		struct device *hwmon;
+
+		hwmon = devm_hwmon_device_register_with_info(&client->dev,
+							     "samsung_galaxybook_ec",
+							     ec, &galaxybook_hwmon_chip,
+							     NULL);
+		if (IS_ERR(hwmon))
+			dev_warn(&client->dev, "fan speed unavailable: %ld\n",
+				 PTR_ERR(hwmon));
+	}
 
 	/* Establish a known fan policy before exposing the cached profile. */
 	ret = galaxybook_profile_set(&client->dev, PLATFORM_PROFILE_BALANCED);
@@ -819,8 +1159,29 @@ static int samsung_galaxybook_ec_probe(struct i2c_client *client)
 static int galaxybook_ec_resume(struct device *dev)
 {
 	struct samsung_galaxybook_ec *ec = dev_get_drvdata(dev);
+	enum platform_profile_option profile;
 
 	galaxybook_external_power_changed(ec->ac);
+
+	/* Put the charge limit back if the EC lost it. */
+	scoped_guard(mutex, &ec->lock) {
+		if (ec->charge_limit >= 0) {
+			int limit = galaxybook_charge_limit_read(ec);
+
+			if (limit >= 0 && limit != ec->charge_limit &&
+			    galaxybook_charge_limit_query(ec, GALAXYBOOK_EC_CHARGE_LIMIT_SET,
+							  ec->charge_limit) < 0)
+				dev_warn(dev, "failed to restore the charge limit\n");
+		}
+	}
+
+	/* Re-send the chosen fan/performance mode in case the EC reset it. */
+	if (ec->profile_dev) {
+		scoped_guard(mutex, &ec->lock)
+			profile = ec->profile;
+		if (galaxybook_profile_set(dev, profile))
+			dev_warn(dev, "failed to restore performance mode\n");
+	}
 	return 0;
 }
 
@@ -837,6 +1198,7 @@ static struct i2c_driver samsung_galaxybook_ec_driver = {
 		.name = "samsung-galaxybook-ec",
 		.of_match_table = samsung_galaxybook_ec_of_match,
 		.pm = pm_sleep_ptr(&galaxybook_ec_pm_ops),
+		.dev_groups = galaxybook_ec_groups,
 	},
 	.probe = samsung_galaxybook_ec_probe,
 };
