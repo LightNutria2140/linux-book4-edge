@@ -251,6 +251,19 @@
 	status = "disabled";
 };
 
+/*
+ * The headphone codec's buses (WCD938x RX and TX) stay awake: without clock
+ * stop the jack is not seen while they sleep, and with clock stop the TX side
+ * ended stuck in Alert after some wake-ups (no jack, no sound until restart).
+ */
+&swr1 {
+	qcom,keep-bus-awake;
+};
+
+&swr2 {
+	qcom,keep-bus-awake;
+};
+
 &swr3 {
 	status = "disabled";
 };
