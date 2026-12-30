@@ -1768,6 +1768,13 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_enable(dev);
+	/*
+	 * Some boards need the bus running all the time, e.g. for a headset
+	 * codec's jack detection. Like "on" in power/control, so it can still
+	 * be changed there.
+	 */
+	if (of_property_read_bool(dev->of_node, "qcom,keep-bus-awake"))
+		pm_runtime_forbid(dev);
 
 #ifdef CONFIG_DEBUG_FS
 	ctrl->debugfs = debugfs_create_dir("qualcomm-sdw", ctrl->bus.debugfs);

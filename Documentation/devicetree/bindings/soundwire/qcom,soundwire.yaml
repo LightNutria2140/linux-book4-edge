@@ -215,6 +215,13 @@ properties:
           maximum: 4
         - const: 0xff
 
+  qcom,keep-bus-awake:
+    type: boolean
+    description:
+      Keep the controller out of runtime suspend, for peripherals that must
+      always be able to signal the host (for example a headset codec's jack
+      detection) when they cannot do so reliably from clock stop.
+
   label:
     maxItems: 1
 
