@@ -80,7 +80,8 @@ static const unsigned int galaxybook_fan_rpm[] = { 0, 2800, 3300, 3700, 4700 };
 #define GALAXYBOOK_EC_AC_PRESENT	BIT(2)
 #define GALAXYBOOK_EC_BAT_DISCHARGING	BIT(0)
 #define GALAXYBOOK_EC_BAT_CHARGING	BIT(1)
-#define GALAXYBOOK_EC_BAT_FULL		BIT(3)
+/* As _BST bit 3: set whenever the charge limit is on, not "full" */
+#define GALAXYBOOK_EC_BAT_CHARGE_LIMITING	BIT(3)
 
 struct galaxybook_battery_data {
 	int status;
@@ -425,15 +426,6 @@ static int galaxybook_battery_refresh(struct samsung_galaxybook_ec *ec,
 	data->present = !!(flags & GALAXYBOOK_EC_BAT_PRESENT);
 	data->ac_online = !!(flags & GALAXYBOOK_EC_AC_PRESENT);
 
-	if (state & GALAXYBOOK_EC_BAT_FULL)
-		data->status = POWER_SUPPLY_STATUS_FULL;
-	else if (state & GALAXYBOOK_EC_BAT_CHARGING)
-		data->status = POWER_SUPPLY_STATUS_CHARGING;
-	else if (state & GALAXYBOOK_EC_BAT_DISCHARGING)
-		data->status = POWER_SUPPLY_STATUS_DISCHARGING;
-	else
-		data->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
-
 	/* BATC._BST reads the upper big-endian word of B1RR. */
 	ret = galaxybook_ec_read_word(client, GALAXYBOOK_EC_REMAINING, 2,
 				      &data->charge_now);
@@ -480,6 +472,23 @@ static int galaxybook_battery_refresh(struct samsung_galaxybook_ec *ec,
 		current_ma = -1;
 	if (data->cycle_count == 0xffff)
 		data->cycle_count = -1;
+
+	/*
+	 * In the order of the ACPI battery driver: the EC keeps the charge
+	 * limiting bit set while the limit is on, also while charging up to
+	 * it or running on the battery, so it only counts when neither is.
+	 */
+	if (state & GALAXYBOOK_EC_BAT_DISCHARGING)
+		data->status = POWER_SUPPLY_STATUS_DISCHARGING;
+	else if (state & GALAXYBOOK_EC_BAT_CHARGING)
+		data->status = POWER_SUPPLY_STATUS_CHARGING;
+	else if (state & GALAXYBOOK_EC_BAT_CHARGE_LIMITING)
+		data->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+	else if (data->charge_now >= 0 && data->charge_full > 0 &&
+		 data->charge_now >= data->charge_full)
+		data->status = POWER_SUPPLY_STATUS_FULL;
+	else
+		data->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
 
 	if (current_ma >= 0) {
 		current_ma = abs((s16)current_ma);
