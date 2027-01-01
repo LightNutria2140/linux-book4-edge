@@ -360,6 +360,17 @@ module_param(alt_pll, int, 0444);
 MODULE_PARM_DESC(alt_pll,
 		 "Use the Windows 2-lane PLL settings (-1: on the Galaxy Book4 Edge 16\" only (default), 0: never, 1: always)");
 
+/*
+ * On the Galaxy Book4 Edge 16" the module is mounted so that the picture is
+ * mirrored left to right once the 180 degree rotation from the DT has been
+ * undone: text held up to the camera reads backwards. Swap the meaning of
+ * V4L2_CID_HFLIP there so that hflip = 0 gives the unmirrored picture.
+ */
+static int hflip_invert = -1;
+module_param(hflip_invert, int, 0444);
+MODULE_PARM_DESC(hflip_invert,
+		 "Swap the horizontal flip (-1: on the Galaxy Book4 Edge 16\" only (default), 0: never, 1: always)");
+
 #define OV02C10_ALT_PLL_PRE_DIV		0x06
 #define OV02C10_ALT_PLL_MULT		0x71
 #define OV02C10_ALT_PLL_PIXEL_RATE	172800000ULL
@@ -412,6 +423,7 @@ struct ov02c10 {
 	u32 link_freq_index;
 	u8 mipi_lanes;
 	bool alt_pll;
+	bool hflip_invert;
 
 	/* Both protected by the subdev state lock */
 	bool streaming;
@@ -485,12 +497,16 @@ static int ov02c10_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = ov02c10_test_pattern(ov02c10, ctrl->val);
 		break;
 
-	case V4L2_CID_HFLIP:
+	case V4L2_CID_HFLIP: {
+		/* The window offset keeps the Bayer order with the mirror bit */
+		bool hflip = ctrl->val ^ ov02c10->hflip_invert;
+
 		cci_write(ov02c10->regmap, OV02C10_ISP_X_WIN_CONTROL,
-			  ctrl->val ? 2 : 1, &ret);
+			  hflip ? 2 : 1, &ret);
 		cci_update_bits(ov02c10->regmap, OV02C10_ROTATE_CONTROL,
-				BIT(3), ctrl->val ? 0 : BIT(3), &ret);
+				BIT(3), hflip ? 0 : BIT(3), &ret);
 		break;
+	}
 
 	case V4L2_CID_VFLIP:
 		cci_write(ov02c10->regmap, OV02C10_ISP_Y_WIN_CONTROL,
@@ -1007,6 +1023,11 @@ static int ov02c10_probe(struct i2c_client *client)
 		of_machine_is_compatible("samsung,galaxy-book4-edge-16") : alt_pll;
 	if (ov02c10->alt_pll)
 		dev_info(ov02c10->dev, "using the Windows PLL settings\n");
+	ov02c10->hflip_invert = hflip_invert < 0 ?
+		of_machine_is_compatible("samsung,galaxy-book4-edge-16") :
+		hflip_invert;
+	if (ov02c10->hflip_invert)
+		dev_info(ov02c10->dev, "horizontal flip swapped\n");
 
 	ov02c10->img_clk = devm_v4l2_sensor_clk_get(ov02c10->dev, NULL);
 	if (IS_ERR(ov02c10->img_clk))
